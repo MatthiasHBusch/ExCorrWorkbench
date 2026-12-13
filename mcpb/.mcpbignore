@@ -1,0 +1,15 @@
+# environments and caches (uv builds the environment on the user's machine)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+server/lib/
+server/venv/
+# the data never go into the bundle: the user chooses the file in the extension's settings
+*.parquet
+*.csv
+*.zip
+# ... except the paper's list of steel test papers, part of the package (modeling/paper/)
+!**/modeling/paper/fs_steel_papers.csv

@@ -1,0 +1,28 @@
+Source and licence of the files in this folder
+
+The Python modules here (except __init__.py) and fs_steel_papers.csv are taken from the ExCorr 2.0 repository,
+https://github.com/MatthiasHBusch/ExCorr2.0 (author: Matthias Busch), build f51ccae9a5cf. Its content is licensed
+under the Creative Commons Attribution 4.0 International licence (CC BY 4.0),
+https://creativecommons.org/licenses/by/4.0/ (full text in the file LICENSE of that repository).
+
+How they were adapted (each change in the code is marked "WORKBENCH:"):
+
+  alloy.py         from experiments/alloy.py: only composition_inputs and what it calls; module docstring added
+  data.py          from experiments/data.py: only the functions listed in its docstring; load() reads the table
+                   from an argument instead of the experiments' data folder and leaves out the folder guards;
+                   relative imports; module docstring added
+  fam.py           from experiments/fam.py: only FAMILIES, AGG and family_of; module docstring added
+  fm_fewshot.py    from experiments/fm_fewshot.py: only the functions weights and support_share; module docstring added
+  harmonize.py     from experiments/v2_harmonize.py: only mol_info, norm_unit, conc_convert, medium_parse and what
+                   they call; module docstring added
+  models.py        from experiments/models.py: only LGBM, group_folds and fit_predict; module docstring added
+  rankm.py         from experiments/rankm.py: only paper_key and cell_key; module docstring added
+  sar.py           from experiments/sar.py: only the compact description; relative import; module docstring added
+  score.py         from experiments/score.py: only the scorer and its helpers listed in its docstring; relative
+                   imports; module docstring added
+  split.py         from experiments/split.py: only the steel test set and its masks; relative imports; reads
+                   fs_steel_papers.csv from this folder; module docstring added
+  fs_steel_papers.csv  experiments/results/fs_steel_papers.csv, unchanged (source and hash in
+                   fs_steel_papers.SOURCE.txt)
+
+__init__.py and fs_steel_papers.SOURCE.txt are the workbench's own.

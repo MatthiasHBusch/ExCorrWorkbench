@@ -1,0 +1,67 @@
+# Typical questions, step by step
+
+Six questions the workbench is built for (U1 to U6), and how to answer them with this version, in the browser or
+through the agent. Tool names are those of the agent (page `agent`); you can also just ask
+the agent in your own words.
+
+## U1 What is known about compound X (or a class) on alloy Z in medium M?
+
+1. Find the structure. Agent: `search_compounds` with a name ("benzotriazole"), a SMILES or an InChIKey. For a class
+   of compounds use a substructure: `search_compounds` with kind `substructure` and a SMILES or SMARTS of the core,
+   for example `c1ccc2[nH]nnc2c1` for benzotriazoles or `[#7]1~[#7]~[#7]~[#6]~[#6]~1` for any 1,2,3-triazole ring.
+2. Look at the evidence. Agent: `get_compound` with the InChIKey and, if you like, `base_metal`, `alloy_family`,
+   `medium_family` or `method`. You get the values summarised by metal, alloy family, medium and method, and the rows
+   with DOI and locator.
+3. In the browser: the data view, with the compound name or SMILES in the text filter and the facets for metal,
+   alloy family and medium. Click a row for every column and its source.
+
+Also: the map (page Map) shows where the compound lies among similar structures; click it for its values.
+
+## U2 What worked best on AZ31 in NaCl?
+
+1. Agent: `compare_in_cells` with filters `{"facets": {"alloy_family": ["Mg AZ31"], "medium_family": ["NaCl"]}}`.
+   You get the cells (one paper, identical conditions) and the ranking of the compounds inside each, with DOI.
+   Compounds that come out on top in several papers are the strongest evidence.
+2. For an overview of all values: `query_measurements` with the same filters, sorted by IP. Treat this list as
+   a list of candidates, not as a ranking: values of different papers are not directly comparable (page `limits`).
+3. Check the leading values in the papers (DOI and locator), and their flags.
+
+## U3 How would my new molecule do on Mg in 0.05 M NaCl at 25 C and 1 mM?
+
+The evidence (agent or web app):
+
+1. Is it measured? `search_compounds` with its SMILES (exact). If not:
+2. Its nearest measured analogues: `search_compounds` with kind `similarity`, the SMILES and a threshold of about
+   0.4. Then `get_compound` for the closest ones with `base_metal` Mg and `medium_family` NaCl, and
+   `compare_in_cells` to see how they ranked inside their papers.
+
+And the prediction (web app, page Predict): enter the SMILES and the conditions. You get the prediction with its 90 %
+interval from each chosen model, how far the molecule and the conditions are from the measured data, the measured
+values of near compounds with their sources, how much the models disagree, the error that predictions this far from
+their training data had in the cross-validation, and a verdict (inside, borderline, outside) with its rules. "Inside"
+means supported by data, not accurate: expect a rough estimate, not a measurement (page `limits`). The prediction is not an agent tool in this version.
+
+## U4 Train a model only on Mg data
+
+See what such a model would learn from. `query_measurements` with `{"facets": {"BaseMaterial": ["Mg"]}}` gives
+the number of values, papers and structures and the main alloys, media and methods; `compare_in_cells` with the same
+filters shows how many comparisons inside papers exist.
+
+To train and compare models on Mg only, with cross-validation by paper and the scores inside cells: the command line
+(`python -m excorr_workbench.modeling.compare --where BaseMaterial=Mg`, see the README). The web app does not train
+models on a selection in this version.
+
+## U5 I have 300 candidates and budget for 16 tests
+
+For a few candidates, ask the agent whether they or close analogues were measured on your system
+(`search_compounds` with kind `similarity`, then `get_compound`). Measured analogues tell you more than any model.
+
+For many candidates, the page Predict takes a CSV of SMILES with the test system and gives each a prediction with
+its uncertainty and its nearest measured analogues; read them as a ranking with wide error bars, not as a choice.
+This version does not propose batches of experiments (active learning).
+
+## U6 What should I do next?
+
+Ask the agent. In Claude Desktop, the prompt "next_step" of the ExCorr Workbench (or simply the question) lets the
+agent read the state of the workbench (`get_workspace_state`: which data, whether the web app runs, what exists) and
+these pages, and suggest one to three next steps. If no data file is set, the first step is to set it (page `agent`).

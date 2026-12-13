@@ -1,0 +1,280 @@
+# ExCorr Workbench
+
+A local application for ExCorr 2.0, the database of corrosion modulators (inhibition efficiencies of compounds on
+metals, with medium, conditions, method and source). It runs on the user's computer and opens in the browser: find
+what is known about a compound, a class or a material, compare values inside one paper, map the chemical space,
+and predict for new structures and conditions with the uncertainty of each prediction. An agent (Claude Desktop) can
+use it through MCP.
+
+**Status: in development.** The data are not part of this repository; they are the ExCorr 2.0 release
+([github.com/MatthiasHBusch/ExCorr2.0](https://github.com/MatthiasHBusch/ExCorr2.0)), which the workbench downloads.
+
+## Data view and map
+
+- Values are shown as inhibition power IP = -log10(1 - IE/100) by default (1 = 90 %, 2 = 99 %, 0 = no effect,
+  negative = accelerator; IE capped at 99.99 %), the scale the paper models on. A switch at the top of every page
+  shows IE in percent instead; the choice is remembered. The agent tools give both. No value filter by default:
+  all modulators, inhibitors and accelerators; the cap is the only treatment of the values.
+- Data view: all rows of the release, filters (default filter, compound name or SMILES, DOI, sample_id, year,
+  IP or IE, source block, base metal, alloy family, medium family, method, check verdict) with counts per facet,
+  sorting, paging, structure drawings, and every column of a row with its source (DOI, locator).
+- Map (chemical space): one point per structure (InChIKey) of the chosen rows, placed by a layout that is fixed per
+  data build (UMAP of Morgan fingerprints, or PCA of 14 RDKit descriptors), so it does not move when the filters
+  change. Zoom, pan, box and lasso selection, hover with the name, colour by a property (IP or IE median, max, min,
+  with accelerators in red to orange; number of values or papers; main base metal; and, only when switched on, the
+  share of values at or above a threshold you choose), size by the number of values,
+  PNG export. A click on a point shows the structure, its summary, counts by base metal, medium and method, and its
+  values with DOI and locator. The rows are chosen by the map's own small filter panel or by taking over the filters
+  of the data view; a selection opens in the data view as the filter `structures` together with the map's filters, so
+  that it shows the rows the map summarised. The layout is computed once per data build in the background (about a
+  minute for the release) over the structures of the valid rows and stored in the cache folder; later starts read
+  it. The other structures (only outside the valid rows) are placed into it by their most
+  similar structures and drawn as open circles. New molecules are placed the same way through the API (`/api/map/place`;
+  the pages of this version do not use it).
+- The data file is found without asking: the installation downloads the release into the data folder
+  (`excorr-workbench --download`; Windows `%LOCALAPPDATA%\ExCorrWorkbench\data`), and a first start without data
+  starts the same download and shows its progress. Source: the newest GitHub release of
+  `MatthiasHBusch/ExCorr2.0` that holds `excorr_v2_0.parquet` (checked against GitHub's SHA-256); `release.py` can also
+  read a Zenodo record, but none is set in this version; `EXCORR2_URL` or `--url` for another copy. When no release can be reached,
+  the download says so and the file is chosen in the dialog. Another file is chosen with the operating system's file
+  dialog (button *Choose the file...*, link *change* in the footer of every page); every file the workbench reads
+  or writes is chosen this way (`EXR.chooseFile`, `/api/files/dialog`), a typed path stays possible.
+- Precomputed results: when the release also holds `excorr_v2_0_workbench.zip` (the map layout and placements, the
+  LightGBM models in LightGBM's own text format, the calibration; no pickles), the download fetches it after the data
+  and unpacks it into the cache folder, checked file by file (SHA-256) and against the data build; the first start
+  then computes nothing of that. Without it, or for another build, the app computes them as before (`bundle.py`).
+  The maintainer builds it with `excorr-workbench --data ... --build-bundle excorr_v2_0_workbench.zip` (about five
+  minutes the first time) and attaches it to the same release; `--install-bundle ZIP` unpacks one by hand.
+- A second start (the command `excorr-workbench` again) opens the running workbench instead of a second server.
+- The server answers only on 127.0.0.1 and only requests for this machine; requests that change something carry the
+  header `X-ExCorr`.
+
+## Agent link (MCP)
+
+- MCP server for Claude Desktop (stdio, read only): `excorr-workbench-mcp --data ...` or
+  `python -m excorr_workbench.mcp_server --data ...`. Tools `dataset_overview`, `search_compounds` (name, SMILES,
+  InChIKey, substructure, similarity), `get_compound`, `query_measurements` (the filters of the data view),
+  `compare_in_cells` (ranking inside one paper under identical conditions, as the paper's scorer defines a cell),
+  `get_workspace_state`, `list_docs`, `read_docs`; the doc pages and the state as resources; a prompt `next_step`.
+  Every value comes with DOI and locator; every answer is capped at 50,000 characters and says what was cut.
+- Documentation for chemists and the agent in `src/excorr_workbench/docs/` (overview, data, limits, workflows,
+  agent); setting up Claude Desktop is in `docs/agent.md`.
+- Claude Desktop bundle: `python mcpb/build.py` builds `dist/excorr-workbench-<version>.mcpb` (see `mcpb/README.md`).
+
+## Predictions
+
+- Page *Predict*: compounds and conditions in a table (typed, or loaded from a CSV or a SMILES list through the file
+  dialog), a choice of models, and for every row the prediction in IP or IE with its interval plus the uncertainty
+  metrics: chemical distance to the measured compounds, distance in the conditions, the measured values of near
+  compounds with their sources, the models' spreads and disagreement, the cross-validated error at that distance, and
+  a domain verdict (inside / borderline / outside) with its rules. Results are saved as CSV through the dialog.
+- The models of the loaded build are prepared once in the background (training rows, reference, each model fitted on
+  every row, the calibration by a 5-fold cross-validation of the compact model, about 4 minutes on the first start
+  without the precomputed results) and stored in the cache folder; later starts read them in seconds. API: `/api/predict/status`, `/prepare`,
+  `/api/predict`, `/table`, `/export` (`prediction.py`, `routes_predict.py`).
+
+## Model core (library)
+
+- Training rows and target exactly as the paper builds them (`modeling.rows.load`: default filter, drop flags,
+  repeats, paper groups with linked papers merged; target IP), with the build id of the data attached.
+- Models behind one interface (`fit`, `predict` -> mean and a 90 % interval, `info` with build id, feature
+  version and the interval used): the paper's compact LightGBM, LightGBM on Morgan fingerprints, LightGBM on
+  conditions only (baseline), random forest, k nearest neighbours by Tanimoto (the measured analogues), Gaussian
+  process with a Tanimoto kernel. A model fitted for use always trains on every row; no value is filtered (IE is only
+  capped at 99.99 %, accelerators are kept).
+- The LightGBM interval is by default predictive: where a new measurement from a new paper falls (quantiles of
+  out-of-bag residuals over paper groups, per base metal). `interval="model"` gives the spread of the model instead.
+- The paper's transfer model (pool + target rows, target rows weighted up; default the paper's rule, adjustable as
+  the target's share of the weight or a factor per row, plus a factor for own results) as a mode of any model.
+- Cross-validation by paper group with the paper's scores (R2, MAE, R2 inside cells, pairs in the right order) and the
+  coverage of the intervals (also on the accelerators alone). Comparison table from the command line:
+
+  ```
+  python -m excorr_workbench.modeling.compare --data C:\path\to\excorr_v2_0.parquet [--where BaseMaterial=Mg]
+      [--models compact,lgbm_fp,rf,knn,gp] [--folds 5] [--transfer] [--ci]
+  ```
+
+  Options for testing only (all off by default):
+
+  | option | what it does |
+  |---|---|
+  | `--scheme lopo` | leave one paper group out instead of 5 folds (many fits; refused above `--max-folds`, 300) |
+  | `--reps R` | R repetitions with seeds seed..seed+R-1, scores averaged |
+  | `--per-paper` | also the mean over papers (every paper counts once); `--paper-table FILE` writes every paper's scores |
+  | `--holdout steel-test` | leave the paper groups of the paper's 10 steel test papers out of the evaluation |
+  | `--holdout-dois FILE` | leave the paper groups of the papers listed in FILE (one DOI per line) out |
+  | `--paired` | with `--where`: every model as selection only and in transfer mode on the same folds; without: all models on the same folds; paired differences with the paper's paired bootstrap |
+  | `--protocol paper` | the paper's own CV over papers (steel test papers out, nine families scored, 20 repetitions); prints the paper's numbers beside |
+  | `--interval model` | LightGBM interval as the model's spread instead of the predictive interval |
+
+- Predictions for use (`modeling.predict`): `build_queries` turns what a user enters into query rows. It reads:
+  - SMILES;
+  - metal, or an alloy as printed;
+  - medium as printed, or family plus molarity;
+  - concentration with unit (mM, M, ppm, mg/L, g/L, wt%), temperature, time, pH and method.
+
+  Values are read with the build's own parsers and come back with messages per row: unreadable SMILES, unknown
+  unit, a metal or medium the data do not hold. `get(name, d)` fits a model on every row of a build once and stores
+  it (gzip pickle in the cache folder, `models/`); later calls load it.
+
+  Fit time on all 56,767 rows on the development machine, and stored file size (gzip):
+
+  | model | fit | file |
+  |---|---|---|
+  | compact | 38 s | 14 MB |
+  | cond | 33 s | 14 MB |
+  | lgbm_fp | 93 s | 14 MB |
+  | rf | 25 s | 139 MB |
+  | knn | 2 s | 1 MB |
+  | gp | 6 s | 1 MB |
+- Uncertainty of a prediction for a new compound under given conditions (`modeling.uncertainty.assess`): one record
+  per query with every metric's value, unit, meaning and comparison with the training data. Sections:
+  - chemical distance: nearest and top-5 Tanimoto with percentile, structure / InChIKey known, compact-space distance;
+  - distance in conditions: support of metal, medium, method; range checks; distance to the nearest row on the same
+    metal and medium; joint similarity;
+  - spread of the near compounds and their analogues with DOIs, beside the typical repeat spread;
+  - the models' intervals, ensemble, tree and GP spreads, and their disagreement;
+  - the cross-validated error at this distance from the training structures;
+  - an inside / borderline / outside verdict with its rules spelled out.
+
+  From the command line:
+  `python -m excorr_workbench.modeling.uncertainty --data ... --query "smiles=...;metal=Mg;medium=NaCl;conc_mM=5"`.
+- The paper's code is vendored as frozen copies (`modeling/paper/`, from `experiments/` of the release);
+  `tests/test_modeling_paper.py` imports the release's own experiment code read-only and checks that rows, inputs,
+  folds, the compact model's fit, the cell scores, the transfer weights, the families and the steel test set are
+  identical on the release. It needs `EXCORR2_DATA` (the release table) and `EXCORR2_PAPER_EXP` (the folder
+  `experiments/` of a clone of the release), else it is skipped. A further check, that the paper protocol reproduces
+  the paper's `t_cells.csv` from the paper's own predictions, also needs those predictions. They are not distributed:
+  running the release's `experiments/fm_run.py` (the paper's cross-validation over papers, split `study`) writes them
+  to `experiments/cache/fm_pred/`. Without them the check is skipped.
+
+## Install
+
+Python 3.11 or later (`requires-python` in `pyproject.toml`; tested with 3.11). In a new virtual environment:
+
+```
+python -m venv excorr-env
+excorr-env\Scripts\python -m pip install git+https://github.com/MatthiasHBusch/ExCorrWorkbench
+```
+
+(this needs git), or from a clone: `git clone https://github.com/MatthiasHBusch/ExCorrWorkbench`, then
+`pip install .` in it. pip
+installs about 60 packages (RDKit, pandas, pyarrow, LightGBM, scikit-learn, UMAP, FastAPI and what they need) and the
+commands `excorr-workbench` (the app) and `excorr-workbench-mcp` (the agent link). Nothing creates a desktop shortcut
+or a start menu entry; start the app with the command.
+
+The data: `excorr-workbench --download` fetches the release table into the data folder from the newest public
+release of [MatthiasHBusch/ExCorr2.0](https://github.com/MatthiasHBusch/ExCorr2.0). It works only once that
+repository has a public release with the file; until then it says so, and you give the file yourself:
+`excorr-workbench --data C:\path\to\excorr_v2_0.parquet` (remembered for the next start), or
+`excorr-workbench --download --url <address of a copy>`.
+
+The first start opens the browser at http://127.0.0.1:8750 (or the next free port). Without a data file it starts the
+download, and asks for the file when the release cannot be reached. The first visit of the map computes its layout
+(about a minute), the first visit of the page Predict prepares the models (about four minutes); both are stored in
+the cache folder and read in seconds later. With the precomputed results of the release (see above) the layout, the
+LightGBM models and the calibration are read from them; the other two default models of the page Predict (measured
+analogues and Gaussian process, about 8 s) are still fitted and the compact description of the structures is built
+(about 10 s).
+
+## Run (development)
+
+Python 3.11 or later.
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install -e .[dev]        # or, without installing: python run_dev.py ...
+.venv\Scripts\excorr-workbench --data C:\path\to\excorr_v2_0.parquet
+```
+
+`run_dev.py` starts the checkout without installing it (also in a git worktree): `python run_dev.py --data ... --port
+8751 --no-browser`. The data file is the release table `excorr_v2_0.parquet` (structure column `isomeric_SMILES`). A
+table that names the structure column `canonical_SMILES` is read as well.
+
+Tests: `python -m pytest` (a synthetic table). With the environment variable `EXCORR2_DATA` set to the release
+table, the counts of the release are checked too, and with `EXCORR2_PAPER_EXP` as well the identity with the paper's
+code (see above).
+
+## Versions
+
+The dependencies are not pinned (only lower bounds in `pyproject.toml`): other versions are fine, and nothing needs
+to be at the level of the paper.
+
+For the record, what is known to work:
+
+| | Python | RDKit | LightGBM | scikit-learn | pandas | numpy | scipy |
+|---|---|---|---|---|---|---|---|
+| paper (`experiments/requirements.txt` of the release) | 3.11 | 2026.3.6 | 4.7.0 | 1.8.0 | 3.0.6 | 2.4.6 | 1.17.1 |
+| workbench, tested 2026-12-13 | 3.11.17 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
+
+What another version changes:
+
+- **Structure features.** RDKit 2026.9 perceives aromaticity differently from 2026.3 in about 10 macrocycles of
+  the release. Their logP, TPSA and ring counts change.
+- **Paper protocol.** Refitted with other versions, the models differ slightly from the paper's fits, so
+  `--protocol paper` gives numbers close to, but not exactly, the paper's (printed beside them).
+- **Identity tests.** `tests/test_modeling_paper.py` runs the paper's code and the workbench's copy under the same
+  installed versions, so it holds with any version.
+- **Stored models and the calibration.** They are keyed by the library versions and are refitted by themselves
+  after an update.
+
+## Layout
+
+```
+src/excorr_workbench/
+  data.py         the release table and the queries of the data view
+  chem.py         structure drawings; the size limit of a structure a user enters (200 heavy atoms, 2,000
+                  characters), checked by every route that takes a SMILES
+  server.py       puts the API modules (routes_*.py) and the pages (web/) together; guards
+  routes_data.py  API of the data view
+  space.py        the map: per-structure table of a filter, the stored layout, placing new molecules
+  routes_map.py   API of the map (/api/map/...)
+  prediction.py   the page Predict: models of the loaded build prepared in the background, tables in, CSV out
+  routes_predict.py  API of the page Predict (/api/predict/...)
+  files.py        the operating system's file dialog (/api/files/dialog) and the paths it returned
+  scale.py        the scales IP and IE (the cap at 99.99 %)
+  deps.py         shared pieces of the API modules
+  cli.py          command excorr-workbench
+  release.py      download of the release (GitHub, Zenodo, an address of one's own) and of its precomputed results
+  bundle.py       the precomputed results of a build (map, models, calibration): built, checked, unpacked
+  config.py       settings that outlive a session (data file)
+  search.py       structure search: name, SMILES, InChIKey, substructure, similarity (cached per data file)
+  evidence.py     compact rows with their source, summaries, cells (one paper, identical conditions) and rankings
+  helpdocs.py     the documentation pages (docs/*.md) for the agent and the help panel
+  mcp_server.py   MCP server for Claude Desktop (command excorr-workbench-mcp)
+  docs/           documentation for users and the agent (Markdown)
+  web/            pages: index.html (data view), map.html (map), predict.html (page Predict), each with its own .js,
+                  common.js (shared, navigation), app.css (basic styles), vendor/ (plotly.min.js, see
+                  vendor/NOTICE.txt)
+  modeling/       model core (no web code)
+    rows.py       the paper's training rows and target, build id, selections (--where)
+    features.py   feature frames: compact description, Morgan fingerprints, conditions, material; structure caches
+    models.py     the model interface and the models (compact, lgbm_fp, cond, rf, knn, gp)
+    transfer.py   the transfer mode: target weights (paper rule, share, factor, own results) and the Transfer wrapper
+    evaluate.py   cross-validation by paper group (5 folds or leave one paper out, repetitions), scores, per-paper
+                  scores, paired differences, the paper's protocol
+    holdout.py    papers held out of an evaluation: the steel test set, a DOI list
+    compare.py    command: comparison table of models
+    predict.py    query rows from user input (with messages), models fitted on all rows, saved and reloaded per build
+    uncertainty.py  uncertainty metrics of a prediction for a new compound (record per query; command)
+    vendored.py   calls into the frozen paper code: its SystemExit becomes an ordinary error
+    paper/        frozen copies of the paper's code (data, sar, alloy, rankm, score, models, fm_fewshot, fam, split),
+                  of the build's parsers (harmonize: concentration, medium) and the paper's steel test list
+                  (fs_steel_papers.csv, source in fs_steel_papers.SOURCE.txt); do not edit. Source, licence
+                  (CC BY 4.0) and adaptations in paper/NOTICE.txt
+mcpb/             Claude Desktop bundle: manifest, bundle pyproject, entry point, build.py
+tests/
+```
+
+Map layouts, structure features and fitted models are cached in the cache folder (Windows
+`%LOCALAPPDATA%\ExCorrWorkbench\cache`), not beside the settings in `%APPDATA%`, which roams with the profile.
+
+Each part of the application brings its own `routes_<part>.py`, its own page in `web/` and its entry in `EXR.NAV`
+(`web/common.js`).
+
+## Licence
+
+The workbench is released under the MIT licence (`LICENSE`). Two parts keep the terms of their sources: the copies
+of the paper's code and its steel test list in `src/excorr_workbench/modeling/paper/` come from the ExCorr 2.0
+repository under CC BY 4.0 (`modeling/paper/NOTICE.txt`), and `web/vendor/plotly.min.js` is plotly.js under the MIT
+licence of its authors (`web/vendor/NOTICE.txt`). The dataset is not part of this repository; it is released under CC BY 4.0.

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ExCorr Workbench: predict</title>
+<link rel="icon" href="excorr.ico">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="workbench.css">
+<link rel="stylesheet" href="predict.css">
+<script src="common.js" defer></script>
+<script src="predict.js" defer></script>
+</head>
+<body class="scroll">
+<header class="top">
+  <h1>ExCorr Workbench</h1>
+  <nav id="nav"></nav>
+  <span class="grow"></span>
+  <span class="small muted">every value with its source</span>
+</header>
+<main class="page wide" id="main">
+  <h1>Predict</h1>
+  <p class="lead">A prediction for a new compound under given conditions, with what speaks for and against it: how far
+    the compound and the conditions are from the measured data, what similar compounds measured, how much the models
+    disagree, and how large the error was in the cross-validation for compounds this far from their training data.
+    Predictions for new compounds are uncertain: in the paper the models order compounds inside a paper only weakly
+    (R2 inside cells 0.16 for new papers and new compounds). Read every prediction together with its metrics.</p>
+  <section class="prep" id="prep"><p class="small muted">Loading…</p></section>
+  <h2>Compounds and conditions</h2>
+  <p class="small muted">One row per prediction. Base metal (Fe, Cu, Mg …) and/or the alloy as printed (mild steel,
+    AZ31B, brass …: the base metal is then looked up); medium as printed (1 M HCl, 3.5 wt.% NaCl …); concentration with
+    its unit (mM, M, µM, ppm, mg/L, g/L, wt%). Empty fields are allowed; the metrics then say what is missing.</p>
+  <div class="qwrap"><table class="qtab" id="qtab"></table></div>
+  <p class="actions">
+    <button id="q-add">+ row</button>
+    <button id="q-load" title="a CSV or Excel table (columns SMILES, metal, alloy, medium, conc, conc_unit, temperature_C, duration_h, pH, method, name) or a list of SMILES">Load a table…</button>
+    <button id="q-example">Example</button>
+    <button id="q-clear">Clear</button>
+    <span class="grow"></span>
+    <button id="q-save" disabled>Save results…</button>
+    <button id="q-go" class="primary">Predict</button>
+  </p>
+  <div id="msg"></div>
+  <div id="results"></div>
+</main>
+<footer class="stamp" id="footer"></footer>
+</body>
+</html>

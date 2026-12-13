@@ -1,0 +1,220 @@
+/* Shared helpers of the ExCorr Workbench pages: escaping, formatting, the API, the navigation bar and the footer.
+   No libraries and nothing from the network: the pages talk only to the local server they came from. */
+"use strict";
+var EXR = window.EXR || {};
+window.EXR = EXR;
+
+/* pages of the application, in the order of the navigation bar; each part adds its own entry */
+EXR.NAV = [
+  ["index.html", "Data"],
+  ["map.html", "Map"],
+  ["predict.html", "Predict"]
+];
+
+EXR.esc = function (s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+};
+
+EXR.fmt = function (v) {
+  if (v == null || (typeof v === "number" && isNaN(v))) return "";
+  if (typeof v === "number") return String(Math.round(v * 1e6) / 1e6);
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  return String(v);
+};
+
+/* GET when body is undefined, else POST as JSON; rejects with the server's message */
+EXR.api = function (path, body) {
+  var opt = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-ExCorr": "1" },
+    body: JSON.stringify(body)
+  };
+  return fetch("/api/" + path, opt).then(function (r) {
+    return r.text().then(function (t) {
+      var j = null;
+      try { j = t ? JSON.parse(t) : null; } catch (e) { /* not JSON */ }
+      if (!r.ok) throw new Error((j && j.detail) || r.status + " " + r.statusText);
+      return j;
+    });
+  });
+};
+
+EXR.svgSrc = function (smiles, size) {
+  return smiles ? "/api/structure.svg?size=" + (size || "s") + "&smiles=" + encodeURIComponent(smiles) : "";
+};
+
+/* a drawing the server refuses (a structure above the size limit, 422) or cannot make (unreadable SMILES, 404):
+   a short text in place of the broken image. Error events of images do not bubble, so they are caught on the way
+   down; inline onerror handlers are not allowed by the pages' Content-Security-Policy. */
+document.addEventListener("error", function (e) {
+  var img = e.target;
+  if (!img || img.tagName !== "IMG" || (img.getAttribute("src") || "").indexOf("/api/structure.svg") !== 0) return;
+  var ph = document.createElement("span");
+  ph.className = "nodraw small muted";
+  ph.textContent = "no drawing";
+  ph.title = "The structure is not drawn: too large (more than 200 heavy atoms or 2,000 characters) or not readable.";
+  if (img.parentNode) img.parentNode.replaceChild(ph, img);
+}, true);
+
+EXR.doiLink = function (doi) {
+  return doi ? '<a href="https://doi.org/' + encodeURI(doi) + '" target="_blank" rel="noopener noreferrer">' +
+    EXR.esc(doi) + "</a>" : "";
+};
+
+EXR.renderNav = function () {
+  var el = document.getElementById("nav");
+  if (!el) return;
+  var here = location.pathname.split("/").pop() || "index.html";
+  el.innerHTML = EXR.NAV.map(function (p) {
+    return '<a href="' + p[0] + '"' + (p[0] === here ? ' class="active"' : "") + ">" + EXR.esc(p[1]) + "</a>";
+  }).join("");
+};
+
+EXR.renderFooter = function (meta) {
+  var f = document.getElementById("footer");
+  if (!f || !meta) return;
+  var d = meta.data;
+  f.innerHTML = "ExCorr Workbench " + EXR.esc(meta.version) + " · " + (d ? '<span title="' + EXR.esc(d.path) + '">' +
+    EXR.esc(d.file) + "</span> · " + d.rows.toLocaleString("en") + " rows · sha256 " + d.sha256.slice(0, 12) +
+    ' · <a href="#" id="data-change" title="choose another data file">change</a>' : "no data file") +
+    ' · runs on this computer only · <a href="#" id="app-quit" title="stop the workbench on this computer">quit</a>';
+  var quit = document.getElementById("app-quit");
+  if (quit) quit.onclick = function (e) {
+    e.preventDefault();
+    if (!window.confirm("Stop the ExCorr Workbench? Start it again with the command excorr-workbench.")) return;
+    EXR.api("quit", {}).then(function () {
+      document.body.innerHTML = '<div class="chooser"><h2>The ExCorr Workbench has stopped.</h2>' +
+        '<p>You can close this tab. Start it again with the command <span class="mono">excorr-workbench</span>.</p></div>';
+    }).catch(function (err) { alert(err.message); });
+  };
+  var ch = document.getElementById("data-change");
+  if (ch) ch.onclick = function (e) {
+    e.preventDefault();
+    EXR.chooseFile({ purpose: "data", title: "Choose the ExCorr 2.0 data file (excorr_v2_0.parquet)" }).then(function (p) {
+      if (!p) return null;
+      return EXR.api("data", { path: p }).then(function () { location.reload(); });
+    }).catch(function (err) { alert(err.message); });
+  };
+};
+
+/* the operating system's file dialog, opened by the local server: resolves to the chosen path, or null when cancelled.
+   opts: kind ("open", "save", "folder"), purpose (file types: data, table, smiles, export), title, initialdir,
+   initialfile. Every file the workbench reads or writes is chosen this way; a typed path stays possible. */
+EXR.chooseFile = function (opts) {
+  return EXR.api("files/dialog", opts || {}).then(function (r) { return r && r.path ? r.path : null; });
+};
+
+/* panel shown when the server has no data: the download of the release (started by itself on a first start), the
+   file dialog, or a typed path */
+EXR.renderDataChooser = function (box, meta) {
+  var rel = (meta && meta.release) || {}, dl = rel.download || {};
+  var mb = function (b) { return (b / 1e6).toLocaleString("en", { maximumFractionDigits: 1 }) + " MB"; };
+  box.innerHTML = '<div class="chooser"><h2>The data file</h2>' +
+    '<p>The workbench reads the release table of ExCorr 2.0, <span class="mono">excorr_v2_0.parquet</span>. ' +
+    'The installation downloads it to <span class="mono">' + EXR.esc(rel.default_path || "") + "</span>, where it " +
+    "is found without asking.</p>" +
+    (meta && meta.data_error ? '<p class="warn">' + EXR.esc(meta.data_error) + "</p>" : "") +
+    '<div id="dl-box"></div>' +
+    '<p><button id="data-browse">Choose the file…</button> <span class="small muted">or type its path:</span></p>' +
+    '<p><input type="text" id="data-path" style="width:100%" placeholder="C:\\...\\excorr_v2_0.parquet"></p>' +
+    '<p><button id="data-go">Load</button> <span id="data-msg" class="small"></span></p>' +
+    '<p class="small muted">The file is only read, never changed. A file of your own choice is remembered for the ' +
+    "next start; the link <i>change</i> at the bottom of every page chooses another one later.</p></div>";
+  var msg = document.getElementById("data-msg");
+  function load(path) {
+    msg.textContent = "loading…"; msg.className = "small";
+    return EXR.api("data", { path: path }).then(function () { location.reload(); })
+      .catch(function (e) { msg.textContent = e.message; msg.className = "small warn"; });
+  }
+  document.getElementById("data-go").onclick = function () { load(document.getElementById("data-path").value); };
+  document.getElementById("data-browse").onclick = function () {
+    EXR.chooseFile({ purpose: "data", title: "Choose the ExCorr 2.0 data file (excorr_v2_0.parquet)" }).then(function (p) {
+      if (p) { document.getElementById("data-path").value = p; load(p); }
+    }).catch(function (e) { msg.textContent = e.message + " Type the path into the field instead."; msg.className = "small warn"; });
+  };
+  function showDownload(st) {
+    var b = document.getElementById("dl-box");
+    if (!b) return;
+    if (st.state === "running") {
+      var what = st.phase === "bundle" ? "the precomputed map and models of " + EXR.esc(rel.name || "ExCorr 2.0")
+        : EXR.esc(rel.name || "ExCorr 2.0");
+      b.innerHTML = "<p><b>Downloading " + what + "…</b> " + mb(st.done_bytes || 0) +
+        (st.total_bytes ? " of " + mb(st.total_bytes) : "") + "</p>";
+      setTimeout(function () { EXR.api("data/download").then(showDownload); }, 1000);
+    } else if (st.state === "done") {
+      location.reload();
+    } else if (rel.sources && rel.sources.length) {
+      b.innerHTML = (st.state === "failed" ? '<p class="warn">' + EXR.esc(st.error) + "</p>" : "") +
+        '<p><button id="dl-go">Download ' + EXR.esc(rel.name || "ExCorr 2.0") + '</button> <span class="small muted">from ' +
+        EXR.esc(rel.sources.join(", else ")) + "</span></p>";
+      document.getElementById("dl-go").onclick = function () { EXR.api("data/download", {}).then(showDownload); };
+    } else {
+      b.innerHTML = '<p class="small muted">No download address is set: choose the file.</p>';
+    }
+  }
+  showDownload(dl);
+};
+
+/* localStorage that never throws (it can be switched off) */
+EXR.store = {
+  get: function (k, dflt) {
+    try { var s = window.localStorage.getItem(k); return s ? JSON.parse(s) : dflt; } catch (e) { return dflt; }
+  },
+  set: function (k, v) {
+    try { window.localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; }
+  }
+};
+
+/* ---------------------------------------------------------------- efficiency scale: IP (default) or IE
+   IP = -log10(1 - IE/100), IE capped at 99.99 % (as in the paper and scale.py). The choice is kept per browser and
+   holds on every page; a page redraws on the event "exr-scale". */
+EXR.SCALES = {
+  IP: { label: "IP", title: "inhibition power IP = −log10(1 − IE/100): 1 = 90 %, 2 = 99 %, 3 = 99.9 %; 0 = no effect, negative = accelerator" },
+  IE: { label: "IE %", title: "inhibition efficiency in percent, as printed; negative = accelerator" }
+};
+EXR.scale = function () {
+  var s = EXR.store.get("exr.scale", "IP");
+  return EXR.SCALES[s] ? s : "IP";
+};
+EXR.ipOf = function (ie) {
+  if (ie == null || ie === "" || isNaN(ie)) return null;
+  return -Math.log10(1 - Math.min(+ie, 99.99) / 100);
+};
+EXR.ieOf = function (ip) {
+  if (ip == null || ip === "" || isNaN(ip)) return null;
+  return 100 * (1 - Math.pow(10, -ip));
+};
+/* a value of the given scale (default: the chosen one) as text: IP with two decimals, IE with one and "%" */
+EXR.fmtEff = function (v, s) {
+  if (v == null || isNaN(v)) return "";
+  return (s || EXR.scale()) === "IP" ? (+v).toFixed(2) : String(Math.round(v * 10) / 10) + " %";
+};
+EXR.setScale = function (s) {
+  if (!EXR.SCALES[s] || s === EXR.scale()) return;
+  EXR.store.set("exr.scale", s);
+  EXR.renderScale();
+  document.dispatchEvent(new CustomEvent("exr-scale", { detail: s }));
+};
+EXR.renderScale = function () {
+  var nav = document.getElementById("nav");
+  if (!nav) return;
+  var box = document.getElementById("scale");
+  if (!box) {
+    box = document.createElement("span");
+    box.id = "scale";
+    nav.parentNode.insertBefore(box, nav.nextSibling);
+  }
+  var s = EXR.scale();
+  box.innerHTML = '<span class="small muted">efficiency as</span>' + Object.keys(EXR.SCALES).map(function (k) {
+    return '<button type="button" data-s="' + k + '"' + (k === s ? ' class="on"' : "") + ' title="' +
+      EXR.esc(EXR.SCALES[k].title) + '">' + EXR.esc(EXR.SCALES[k].label) + "</button>";
+  }).join("");
+  Array.prototype.forEach.call(box.querySelectorAll("button"), function (b) {
+    b.onclick = function () { EXR.setScale(b.dataset.s); };
+  });
+};
+
+EXR.renderNav();
+EXR.renderScale();

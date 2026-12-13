@@ -1,0 +1,9 @@
+# one line ending for every platform; Windows-only scripts keep CRLF
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.svg text
+# a byte copy of the release's file, checked byte for byte against it: keep its bytes
+src/excorr_workbench/modeling/paper/fs_steel_papers.csv -text
+*.ico binary

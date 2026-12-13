@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ExCorr Workbench: map</title>
+<link rel="icon" href="excorr.ico">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="workbench.css">
+<link rel="stylesheet" href="map.css">
+<script src="vendor/plotly.min.js" defer></script>
+<script src="common.js" defer></script>
+<script src="map.js" defer></script>
+</head>
+<body class="app">
+<header class="top">
+  <h1>ExCorr Workbench</h1>
+  <nav id="nav"></nav>
+  <span class="grow"></span>
+  <span class="small muted">every value with its source</span>
+</header>
+<div class="bmain" id="main">
+  <aside class="filters" id="filters"><p class="small muted" id="loading">Loading…</p></aside>
+  <section class="maparea">
+    <div class="mapbar" id="mapbar"></div>
+    <div class="mapinfo">
+      <span>One point is one structure (InChIKey); its values are summarised over the chosen rows.
+        Positions show structural similarity, not efficiency.</span>
+      <span id="mapcounts"></span>
+    </div>
+    <div class="plotbox"><div id="plot"></div><div class="mapmsg" id="mapmsg" hidden></div></div>
+    <div class="selbar" id="selbar"></div>
+  </section>
+  <aside class="detail" id="detail"><p class="muted small">Click a point for its structure, its values and their
+    sources.</p></aside>
+</div>
+<footer class="stamp" id="footer"></footer>
+</body>
+</html>

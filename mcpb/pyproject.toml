@@ -1,0 +1,18 @@
+# The Python project of the Claude Desktop bundle (server.type "uv"): Claude Desktop runs
+# `uv run --directory <bundle> src/server.py`, and uv installs Python and these dependencies on the first start.
+# No [build-system]: uv then installs only the dependencies; the package itself is copied into src/ by build.py.
+# build.py writes the version of the package into this file in the staged copy.
+[project]
+name = "excorr-workbench-mcp"
+version = "0.1.0.dev0"
+description = "MCP server of the ExCorr Workbench for Claude Desktop (read access to ExCorr 2.0)"
+authors = [{ name = "Matthias Busch" }]
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3,<3",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=15",
+    "rdkit>=2024.3",
+]

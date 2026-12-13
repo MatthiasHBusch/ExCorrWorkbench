@@ -1,0 +1,27 @@
+plotly.min.js
+  plotly.js 4.1.1, unchanged, copied from the Python package plotly 7.2.0
+  (site-packages/plotly/package_data/plotly.min.js; sha256 3b6e15d45dbb7fca5bd2094291e961ddc5472cd887009e6009a56dab668d721f).
+  The map page (map.html) loads it from here, so that nothing comes from the network.
+  To update: copy the file of a newer plotly package and change the versions and the hash above.
+
+plotly.js is published under the MIT licence:
+
+  Copyright (c) 2012-2026 Plotly, Inc.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.

@@ -1,0 +1,46 @@
+{
+  "manifest_version": "0.4",
+  "name": "excorr-workbench",
+  "display_name": "ExCorr Workbench",
+  "version": "0.1.0-dev.0",
+  "description": "Read access to ExCorr 2.0, the database of corrosion-inhibitor efficiencies: search structures, see what was measured with its sources, compare compounds inside papers.",
+  "long_description": "ExCorr 2.0 collects inhibition efficiencies of corrosion inhibitors from the literature: one row is one efficiency of one compound on one metal in one medium under one set of conditions by one method, with its DOI and the place in the paper. This extension lets Claude search the structures (name, SMILES, InChIKey, substructure, similarity), summarise what is known about a compound, select measurements with the filters of the workbench, and rank compounds inside papers under identical conditions, which is more reliable than comparing values of different papers. It only reads; what the tools return becomes part of your conversation with Claude. The data file is not part of the extension: the ExCorr Workbench installation downloads it, and the extension finds it there. Choose another excorr_v2_0.parquet in the settings only if you want a different copy.",
+  "author": {
+    "name": "Matthias Busch"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "uv",
+    "entry_point": "src/server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "src/server.py", "--data=${user_config.data_file}"]
+    }
+  },
+  "user_config": {
+    "data_file": {
+      "type": "file",
+      "title": "ExCorr 2.0 data file",
+      "description": "Only to use another copy of the release table excorr_v2_0.parquet. Left empty, the server takes the environment variable EXCORR2_DATA, else the file chosen in the ExCorr Workbench web app if it still exists, else the release downloaded into the data folder.",
+      "required": false
+    }
+  },
+  "tools": [
+    {"name": "dataset_overview", "description": "The build, counts by block, metal, alloy family, medium and method, the default filter and the main caveats."},
+    {"name": "search_compounds", "description": "Find structures by name, SMILES, InChIKey, substructure or similarity, with values, papers, metals tested and median IP and IE."},
+    {"name": "get_compound", "description": "One compound: identity, its values summarised by metal, alloy family, medium and method, and its rows with DOI, locator and flags."},
+    {"name": "query_measurements", "description": "Rows selected with the filters of the data view (default filter on), compact, each with DOI and locator."},
+    {"name": "compare_in_cells", "description": "Rank compounds inside one paper under identical conditions, for a paper, a compound or a selection."},
+    {"name": "get_workspace_state", "description": "Data file, build, version, whether the web app runs, and what this version offers and does not."},
+    {"name": "list_docs", "description": "The documentation pages."},
+    {"name": "read_docs", "description": "One documentation page: overview, data, limits, workflows, agent."}
+  ],
+  "prompts_generated": true,
+  "keywords": ["corrosion", "inhibitor", "chemistry", "database", "ExCorr"],
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "python": ">=3.11"
+    }
+  }
+}

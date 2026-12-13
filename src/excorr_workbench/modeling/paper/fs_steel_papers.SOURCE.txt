@@ -1,0 +1,8 @@
+fs_steel_papers.csv: verbatim copy of the steel test-paper list of the ExCorr 2.0 experiments (read by split.test_papers).
+
+source   experiments/results/fs_steel_papers.csv of the ExCorr 2.0 release (github.com/MatthiasHBusch/ExCorr2.0)
+build    f51ccae9a5cf (experiments/results/BUILD.txt); split.masks finds its 684 test rows of 10 papers on that build
+sha256   dd9215101774b66b7345f7fcf61e9e07991b7175c90c158c1cfffccff86a3102
+
+Not a rule: the 10 test papers (column test == True) are 10 of the 21 papers that passed the rule in column `rule`,
+drawn at random (column `draw`) and fixed. Do not edit; replace only by a new copy of the release's file.
