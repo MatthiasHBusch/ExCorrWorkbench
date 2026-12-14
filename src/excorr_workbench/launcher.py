@@ -477,27 +477,33 @@ def present(url: str, args, open_url=None, open_app=None):
 
 
 # ---- the Edge processes of the profile (Windows API through ctypes; no third-party package)
-def _process_command_line(k, ctypes, pid: int) -> str | None:
-    """The command line of a process (NtQueryInformationProcess, class 60; Windows 8.1 and later)."""
+def _command_line_of(ctypes, h) -> str | None:
+    """The command line of the process behind an open handle (NtQueryInformationProcess, class 60; Windows 8.1 and
+    later; the handle needs PROCESS_QUERY_LIMITED_INFORMATION)."""
     from ctypes import wintypes
+    ntdll = ctypes.WinDLL("ntdll")
+    size = wintypes.ULONG(0)
+    ntdll.NtQueryInformationProcess(wintypes.HANDLE(h), 60, None, 0, ctypes.byref(size))
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if ntdll.NtQueryInformationProcess(wintypes.HANDLE(h), 60, buf, size, ctypes.byref(size)) != 0:
+        return None
+
+    class UNICODE_STRING(ctypes.Structure):
+        _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
+                    ("Buffer", ctypes.c_void_p)]
+    us = UNICODE_STRING.from_buffer(buf)
+    return ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer else ""
+
+
+def _process_command_line(k, ctypes, pid: int) -> str | None:
+    """The command line of a process, None when it cannot be read."""
     h = k.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return None
     try:
-        ntdll = ctypes.WinDLL("ntdll")
-        size = wintypes.ULONG(0)
-        ntdll.NtQueryInformationProcess(wintypes.HANDLE(h), 60, None, 0, ctypes.byref(size))
-        if not size.value:
-            return None
-        buf = ctypes.create_string_buffer(size.value)
-        if ntdll.NtQueryInformationProcess(wintypes.HANDLE(h), 60, buf, size, ctypes.byref(size)) != 0:
-            return None
-
-        class UNICODE_STRING(ctypes.Structure):
-            _fields_ = [("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT),
-                        ("Buffer", ctypes.c_void_p)]
-        us = UNICODE_STRING.from_buffer(buf)
-        return ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer else ""
+        return _command_line_of(ctypes, h)
     finally:
         k.CloseHandle(h)
 
@@ -596,14 +602,21 @@ def close_window(proc=None, wait: float = 5.0, state=None) -> None:
         time.sleep(0.2)
     left = state()[0]
     if left and sys.platform == "win32":
+        import ctypes
         from ctypes import wintypes
         k, _ = _kernel32()
         k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         for pid in left:
-            h = k.OpenProcess(0x0001, False, pid)                           # PROCESS_TERMINATE
+            # the process is checked again through the handle that ends it: between the listing and this call the
+            # pid could have gone to another process
+            h = k.OpenProcess(0x0001 | 0x1000, False, pid)    # PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION
             if h:
-                k.TerminateProcess(h, 0)
-                k.CloseHandle(h)
+                try:
+                    cmd = _command_line_of(ctypes, h)
+                    if cmd and profile_browsers(processes=[(pid, cmd)]):
+                        k.TerminateProcess(h, 0)
+                finally:
+                    k.CloseHandle(h)
     if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
         proc.terminate()
 

@@ -180,13 +180,13 @@ Where things are kept (not in the installation folder):
 
 - data: `%LOCALAPPDATA%\ExCorrWorkbench\data`
 - computed results, the log `workbench.log` and the window's Edge profile (`window`): `%LOCALAPPDATA%\ExCorrWorkbench\cache`
+- settings: `%APPDATA%\ExCorrWorkbench`
 
 The Edge profile `window` is a separate set of Edge settings for the workbench window only, next to (not inside) your
-own Edge profiles. Edge signs it in with your Windows account as it does every new profile; it syncs nothing and
-offers no translations. It keeps, for example, the chosen scale (IP or IE). The workbench removes Edge's caches from
-it after each session, so it stays at a few MB (about 6 MB in our tests); it can be deleted at any time and is made
-anew.
-- settings: `%APPDATA%\ExCorrWorkbench`
+own Edge profiles. Edge may sign it in with the account you use for Windows, as it can do with any new profile; it
+syncs nothing and offers no translations. It keeps, for example, the chosen scale (IP or IE). The workbench removes
+Edge's caches from it after each session, so it stays at a few MB (about 6 MB in our tests); it can be deleted at any
+time and is made anew.
 
 Uninstall: Windows Settings, *Apps*, *Installed apps*, *ExCorr Workbench*, *Uninstall* (quit the workbench and
 Claude Desktop first). It asks whether the data, the computed results and the settings should go too; by default they

@@ -107,8 +107,12 @@ def external_url(text: str) -> str:
     """The address to open, normalised; ValueError when it is refused: anything but http or https (either case),
     user info, whitespace, quotes, backslashes, angle brackets or control characters, an invalid port, and hosts that
     are this machine or a private network (loopback, private, link-local and other non-global addresses, localhost):
-    the pages link only to public sites (doi.org), and the route must not open local services."""
+    the pages link only to public sites (doi.org), and the route must not open local services. A host that is not an
+    IP address must be a public DNS name: labels of letters, digits and hyphens with a dot between them and a last
+    label that starts with a letter. That refuses the spellings a browser reads as an address of this machine
+    (127.1, 2130706433, 0x7f.0.0.1, a percent-encoded host) and names without a dot (hosts of the local network)."""
     import ipaddress
+    import re
     import urllib.parse
     if not text or len(text) > 2000 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\"'<>`\\{}|^"
                                            for c in text):
@@ -131,6 +135,14 @@ def external_url(text: str) -> str:
         ip = None
     if ip is not None and not ip.is_global:
         raise ValueError("not this machine or a private network")
+    if ip is None:
+        try:
+            name = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise ValueError("not a host name") from None
+        if len(name) > 253 or not re.fullmatch(
+                r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
+            raise ValueError("not a public host name")
     netloc = (f"[{host}]" if ip is not None and ip.version == 6 else host.lower()) + (f":{port}" if port else "")
     return urllib.parse.urlunsplit((scheme, netloc, u.path, u.query, u.fragment))
 

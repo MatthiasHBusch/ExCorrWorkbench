@@ -545,7 +545,10 @@ def test_links_leave_through_the_default_browser_only_for_http(client, monkeypat
                 'https://a.org/"x', "https://a.org\\@b.org/", "https://a.org/<x>", "https://a.org:99999/",
                 "http://127.0.0.1:8750/api/quit", "http://localhost/", "http://x.localhost/", "http://[::1]/",
                 "http://10.0.0.1/", "http://192.168.1.1/", "http://169.254.1.1/", "http://0.0.0.0/",
-                "https://a.org/\x7f", "https://a.org/\x00", "x" * 2001):
+                "https://a.org/\x7f", "https://a.org/\x00", "x" * 2001,
+                # spellings a browser reads as this machine, and names of the local network
+                "https://%31%32%37.0.0.1/", "http://2130706433/", "http://0x7f.0.0.1/", "http://127.1/",
+                "http://intranet/", "https://exa_mple.org/", "https://a..org/"):
         assert client.post("/api/open-external", json={"url": bad}, headers=h).status_code == 400, bad
     assert client.post("/api/open-external", json={"url": "https://doi.org/x"}).status_code == 403  # no X-ExCorr
     assert len(opened) == 2
