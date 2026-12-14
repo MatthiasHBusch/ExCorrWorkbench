@@ -96,6 +96,70 @@ def quit_app(request: Request):
     return {"stopping": True}
 
 
+class External(BaseModel):
+    url: str
+
+
+OPEN_LIMIT = (5, 10.0)              # at most 5 addresses per 10 seconds
+
+
+def external_url(text: str) -> str:
+    """The address to open, normalised; ValueError when it is refused: anything but http or https (either case),
+    user info, whitespace, quotes, backslashes, angle brackets or control characters, an invalid port, and hosts that
+    are this machine or a private network (loopback, private, link-local and other non-global addresses, localhost):
+    the pages link only to public sites (doi.org), and the route must not open local services."""
+    import ipaddress
+    import urllib.parse
+    if not text or len(text) > 2000 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "\"'<>`\\{}|^"
+                                           for c in text):
+        raise ValueError("characters that do not belong into an address")
+    u = urllib.parse.urlsplit(text)
+    scheme = u.scheme.lower()
+    if scheme not in ("http", "https") or not u.netloc:
+        raise ValueError("only http and https addresses")
+    if "@" in u.netloc or u.username is not None or u.password is not None:
+        raise ValueError("no user name or password in the address")
+    host = (u.hostname or "").rstrip(".")
+    port = u.port                                     # ValueError when it is not a number in range
+    if not host:
+        raise ValueError("no host")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("not this machine")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and not ip.is_global:
+        raise ValueError("not this machine or a private network")
+    netloc = (f"[{host}]" if ip is not None and ip.version == 6 else host.lower()) + (f":{port}" if port else "")
+    return urllib.parse.urlunsplit((scheme, netloc, u.path, u.query, u.fragment))
+
+
+@router.post("/open-external")
+def open_external(link: External, request: Request):
+    """Open a link that leaves the workbench (a DOI) in the default browser: the app window of the launcher
+    (launcher.py) has no tabs, and its own Edge profile is not the person's browser. Only public http and https
+    addresses (external_url); at most OPEN_LIMIT; like every changing request, only with the header X-ExCorr
+    (server.py)."""
+    import collections
+    import time
+    import webbrowser
+    try:
+        url = external_url(link.url)
+    except ValueError as e:
+        raise HTTPException(400, f"This address is not opened: {e}.") from None
+    recent = getattr(request.app.state, "opened", None)
+    if recent is None:
+        recent = request.app.state.opened = collections.deque()
+    now = time.monotonic()
+    while recent and now - recent[0] > OPEN_LIMIT[1]:
+        recent.popleft()
+    if len(recent) >= OPEN_LIMIT[0]:
+        raise HTTPException(429, "Too many addresses in a short time; wait a few seconds.")
+    recent.append(now)
+    return {"opened": bool(webbrowser.open(url))}
+
+
 @router.get("/data/download")
 def download_status(request: Request):
     return request.app.state.download.status()

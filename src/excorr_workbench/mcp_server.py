@@ -885,6 +885,11 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=f"excorr-workbench-mcp {__version__}")
     args = ap.parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # started from the Windows installation: hold its mutex, so that an installation or removal waits for this
+    # server to end instead of replacing the files it runs from (launcher.hold_installation_mutex)
+    from . import launcher
+    if launcher.hold_installation_mutex():
+        log.info("running from the installation in %s", launcher.installation_folder())
     wb = Workbench(args.data, web_url=args.web_url)
     log.info("ExCorr Workbench MCP server %s, data %s", __version__, wb._path()[0] or "not chosen yet")
     # warm up a moment later, so that loading the data does not slow the client's handshake (both need the GIL);

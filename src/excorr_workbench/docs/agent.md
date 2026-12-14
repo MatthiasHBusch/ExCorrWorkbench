@@ -66,6 +66,28 @@ limitations).
 
 If the agent says that no data file is loaded, set it in the extension's settings and turn the extension off and on.
 
+### With the Windows installer
+
+The installation has no command `excorr-workbench-mcp`; Claude Desktop starts the server with the Python of the
+installation. Add it to the configuration file of Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`),
+with your own installation folder (by default `%LOCALAPPDATA%\Programs\ExCorr Workbench`, written out in full, since
+the file does not expand `%...%`), and quit and restart Claude Desktop (also from the notification area):
+
+```json
+{
+  "mcpServers": {
+    "excorr-workbench": {
+      "command": "C:\\Users\\<you>\\AppData\\Local\\Programs\\ExCorr Workbench\\runtime\\python.exe",
+      "args": ["-I", "-m", "excorr_workbench.mcp_server"]
+    }
+  }
+}
+```
+
+Without `--data` the server takes the release the workbench downloaded into the data folder (or the file chosen in
+the web app). While Claude Desktop runs this server, the installer and the uninstaller ask you to quit Claude Desktop
+first, so that no file in use is replaced.
+
 ### For development: a local checkout
 
 Add the server to the configuration file of Claude Desktop (Windows: `%APPDATA%\Claude\claude_desktop_config.json`,

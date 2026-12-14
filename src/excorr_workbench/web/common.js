@@ -58,6 +58,38 @@ document.addEventListener("error", function (e) {
   if (img.parentNode) img.parentNode.replaceChild(ph, img);
 }, true);
 
+/* the app window of the Windows start (launcher.py: Edge without address bar and tabs, a profile of its own) opens
+   the first page with ?window=1; the mark stays for the window's later pages. There, links that leave the workbench
+   (DOIs, any http or https address of another site, also through window.open) open in the default browser through
+   the local server (/api/open-external) instead of a stripped window of that profile. In a normal browser nothing
+   changes. */
+(function () {
+  try {
+    if (/[?&]window=1(&|$)/.test(location.search)) window.sessionStorage.setItem("exr.window", "1");
+    EXR.inWindow = window.sessionStorage.getItem("exr.window") === "1";
+  } catch (e) { EXR.inWindow = false; }
+  if (!EXR.inWindow) return;
+  EXR.external = function (href) {
+    var u;
+    try { u = new URL(href, location.href); } catch (e) { return false; }
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin === location.origin) return false;
+    /* the server refuses quotes in an address; a DOI may hold an apostrophe, which is sent percent-encoded */
+    EXR.api("open-external", { url: u.href.replace(/'/g, "%27") }).catch(function (err) { alert(err.message); });
+    return true;
+  };
+  function onLink(e) {
+    var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (a && EXR.external(a.getAttribute("href"))) e.preventDefault();
+  }
+  document.addEventListener("click", onLink, true);
+  document.addEventListener("auxclick", onLink, true);
+  var open = window.open;
+  window.open = function (href) {
+    if (href && EXR.external(String(href))) return null;
+    return open.apply(window, arguments);
+  };
+})();
+
 EXR.doiLink = function (doi) {
   return doi ? '<a href="https://doi.org/' + encodeURI(doi) + '" target="_blank" rel="noopener noreferrer">' +
     EXR.esc(doi) + "</a>" : "";
@@ -83,10 +115,12 @@ EXR.renderFooter = function (meta) {
   var quit = document.getElementById("app-quit");
   if (quit) quit.onclick = function (e) {
     e.preventDefault();
-    if (!window.confirm("Stop the ExCorr Workbench? Start it again with the command excorr-workbench.")) return;
+    if (!window.confirm("Stop the ExCorr Workbench? Start it again the way you started it.")) return;
     EXR.api("quit", {}).then(function () {
       document.body.innerHTML = '<div class="chooser"><h2>The ExCorr Workbench has stopped.</h2>' +
-        '<p>You can close this tab. Start it again with the command <span class="mono">excorr-workbench</span>.</p></div>';
+        (EXR.inWindow ? "<p>This window closes by itself.</p>" :
+          '<p>You can close this tab. Start it again the way you started it (for example with the command ' +
+          '<span class="mono">excorr-workbench</span>).</p>') + "</div>";
     }).catch(function (err) { alert(err.message); });
   };
   var ch = document.getElementById("data-change");

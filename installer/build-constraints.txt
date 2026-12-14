@@ -1,0 +1,8 @@
+# The tools that build the workbench wheel (build backend of pyproject.toml), at the versions of the development
+# environment of 2026-12-14. build_installer.py --lock resolves them into build-requirements.lock.
+hatchling==1.33.0
+packaging==26.4
+pathspec==1.1.1
+pluggy==1.7.0
+trove-classifiers==2026.9.21.13
+tomlkit==0.15.3

@@ -26,6 +26,50 @@ def _private_folders(tmp_path_factory):
         yield base
 
 
+TEST_PORT = 18950                    # the default port during the tests: never 8750, where a real workbench may run
+
+
+@pytest.fixture(autouse=True)
+def forbidden(monkeypatch):
+    """No test opens a real browser, starts a real Edge or talks to a workbench on port 8750: the ways out are
+    replaced by stand-ins that refuse and record; a test that wants one of them puts its own stand-in in place (its
+    monkeypatch comes later and wins). A recorded attempt fails the test, also when it happened in a thread."""
+    import webbrowser
+
+    from excorr_workbench import cli, launcher
+    tried = []
+
+    def refuse(what):
+        def stub(*a, **k):
+            tried.append((what, a))
+            raise AssertionError(f"a test tried {what}{a!r}; put a stand-in in place")
+        return stub
+
+    class NoBrowser:
+        name = "refused"
+        open = open_new = open_new_tab = staticmethod(refuse("webbrowser.get().open"))
+
+    for name in ("open", "open_new", "open_new_tab"):
+        monkeypatch.setattr(webbrowser, name, refuse(f"webbrowser.{name}"))
+    monkeypatch.setattr(webbrowser, "get", lambda *a, **k: NoBrowser())
+    if hasattr(os, "startfile"):
+        monkeypatch.setattr(os, "startfile", refuse("os.startfile"))
+    monkeypatch.setattr(launcher, "open_window", lambda url, edge=None: None)   # "no Edge": the fallback is taken
+    real = launcher.running_workbench
+
+    def guarded(port, timeout=0.5):
+        if port == 8750:
+            tried.append(("port 8750", (port,)))
+            raise AssertionError("a test asked port 8750")
+        return real(port, timeout)
+    monkeypatch.setattr(launcher, "running_workbench", guarded)
+    monkeypatch.setattr(launcher, "DEFAULT_PORT", TEST_PORT)
+    monkeypatch.setattr(cli, "DEFAULT_PORT", TEST_PORT)
+    yield tried
+    if tried:
+        pytest.fail(f"the test tried what no test may do: {tried}")
+
+
 def synthetic_table() -> pd.DataFrame:
     rows = [
         # sample_id, df, IUPAC, SMILES, base, alloy_family, medium, method, verdict, block, IE, year, DOI

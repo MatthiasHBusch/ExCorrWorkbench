@@ -150,6 +150,57 @@ use it through MCP.
 
 ## Install
 
+### Windows installer (no Python needed)
+
+For Windows 10 and 11, 64-bit. Download `ExCorrWorkbench-Setup-<version>.exe` (about 180 MB) from the
+[releases page](https://github.com/MatthiasHBusch/ExCorrWorkbench/releases) and double-click it. It installs for your
+user only, without administrator rights, into `%LOCALAPPDATA%\Programs\ExCorr Workbench` (about 0.8 GB on disk). It brings its own Python and every package, so nothing else is needed. It creates the start menu entry
+*ExCorr Workbench*, and a desktop icon if you tick it. At the end it can start the workbench. It installs only into a
+new or empty folder, or over an earlier installation of the workbench, which it replaces; it refuses any other folder
+and folders that are links (junctions) to another place. Files you put next to the program stay, but everything inside
+its folder `runtime` belongs to the program and is replaced or removed with it.
+
+The installer is not signed. Your browser may flag the download as uncommon, and Windows SmartScreen warns for every
+newly downloaded copy ("Windows protected your PC"): click *More info*, then *Run anyway*.
+
+A click on *ExCorr Workbench* shows a small window while it starts, then the workbench opens in a window of its own
+(Microsoft Edge without address bar and tabs, with a profile of its own in the cache folder; without Edge, the
+default browser opens instead). The first start downloads the ExCorr 2.0 data (about 35 MB with the precomputed
+results). Another click opens a further window of the running workbench. Closing all its windows stops the workbench,
+and so does the link *quit* at the bottom of its pages (the window then closes). A tab of the same workbench in
+another browser stops working at the same moment; a browser tab alone never stops it. Links to papers (DOIs) open
+in your default browser. If the workbench cannot start, a message names the log file. To use the default browser
+instead of the window, put `"window": false` into `%APPDATA%\ExCorrWorkbench\config.json` (the settings file; keep
+what else is in it).
+
+Claude Desktop (agent link): the installation has no command `excorr-workbench-mcp`; point Claude Desktop at
+`<installation folder>\runtime\python.exe -I -m excorr_workbench.mcp_server` (`docs/agent.md`).
+
+Where things are kept (not in the installation folder):
+
+- data: `%LOCALAPPDATA%\ExCorrWorkbench\data`
+- computed results, the log `workbench.log` and the window's Edge profile (`window`): `%LOCALAPPDATA%\ExCorrWorkbench\cache`
+
+The Edge profile `window` is a separate set of Edge settings for the workbench window only, next to (not inside) your
+own Edge profiles. Edge signs it in with your Windows account as it does every new profile; it syncs nothing and
+offers no translations. It keeps, for example, the chosen scale (IP or IE). The workbench removes Edge's caches from
+it after each session, so it stays at a few MB (about 6 MB in our tests); it can be deleted at any time and is made
+anew.
+- settings: `%APPDATA%\ExCorrWorkbench`
+
+Uninstall: Windows Settings, *Apps*, *Installed apps*, *ExCorr Workbench*, *Uninstall* (quit the workbench and
+Claude Desktop first). It asks whether the data, the computed results and the settings should go too; by default they
+are kept. It knows only these default folders, which a pip installation of the workbench by the same user shares;
+folders moved with the `EXCORR_WORKBENCH_*` environment variables are not touched. The licences of the bundled
+software are in `THIRD_PARTY_LICENSES.txt` in the installation folder, the version and source of the build in
+`BUILD_INFO.txt`.
+
+Building the installer (maintainers): `python installer/build_installer.py` on Windows with Inno Setup 6, from a
+clean checkout; the docstring of `installer/build_installer.py` describes the steps, the lock files and how to update
+the bundled versions.
+
+### With pip
+
 Python 3.11 or later (`requires-python` in `pyproject.toml`; tested with 3.11). In a new virtual environment:
 
 ```
@@ -160,8 +211,8 @@ excorr-env\Scripts\python -m pip install git+https://github.com/MatthiasHBusch/E
 (this needs git), or from a clone: `git clone https://github.com/MatthiasHBusch/ExCorrWorkbench`, then
 `pip install .` in it. pip
 installs about 60 packages (RDKit, pandas, pyarrow, LightGBM, scikit-learn, UMAP, FastAPI and what they need) and the
-commands `excorr-workbench` (the app) and `excorr-workbench-mcp` (the agent link). Nothing creates a desktop shortcut
-or a start menu entry; start the app with the command.
+commands `excorr-workbench` (the app) and `excorr-workbench-mcp` (the agent link). With pip, nothing creates a desktop
+shortcut or a start menu entry; start the app with the command.
 
 The data: `excorr-workbench --download` fetches the release table into the data folder from the newest public
 release of [MatthiasHBusch/ExCorr2.0](https://github.com/MatthiasHBusch/ExCorr2.0). It works only once that
@@ -169,7 +220,9 @@ repository has a public release with the file; until then it says so, and you gi
 `excorr-workbench --data C:\path\to\excorr_v2_0.parquet` (remembered for the next start), or
 `excorr-workbench --download --url <address of a copy>`.
 
-The first start opens the browser at http://127.0.0.1:8750 (or the next free port). Without a data file it starts the
+The first start opens the browser at http://127.0.0.1:8750 (or the next free port); with `--window` it opens a window
+of its own instead (Microsoft Edge in app mode, if present; closing that window does not stop a server started by the
+command). Without a data file it starts the
 download, and asks for the file when the release cannot be reached. The first visit of the map computes its layout
 (about a minute), the first visit of the page Predict prepares the models (about four minutes); both are stored in
 the cache folder and read in seconds later. With the precomputed results of the release (see above) the layout, the
@@ -206,6 +259,12 @@ For the record, what is known to work:
 |---|---|---|---|---|---|---|---|
 | paper (`experiments/requirements.txt` of the release) | 3.11 | 2026.3.6 | 4.7.0 | 1.8.0 | 3.0.6 | 2.4.6 | 1.17.1 |
 | workbench, tested 2026-12-13 | 3.11.17 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
+| Windows installer 0.1.0.dev0, tested 2026-12-14 | 3.11.18 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
+
+The development environment (Python 3.11.17 from conda-forge) runs the repository's tests. The Windows installer
+bundles Python 3.11.18 of python-build-standalone with the versions of `installer/requirements.lock`; the repository's
+tests were also run on that bundled Python and its packages (with pytest added in a separate environment), and the
+installed workbench was started and queried.
 
 What another version changes:
 
@@ -235,6 +294,8 @@ src/excorr_workbench/
   scale.py        the scales IP and IE (the cap at 99.99 %)
   deps.py         shared pieces of the API modules
   cli.py          command excorr-workbench
+  launcher.py     start from the shortcuts of the Windows installer: a window while it starts, one server
+                  however often it is clicked, a message with the log file when the start fails
   release.py      download of the release (GitHub, Zenodo, an address of one's own) and of its precomputed results
   bundle.py       the precomputed results of a build (map, models, calibration): built, checked, unpacked
   config.py       settings that outlive a session (data file)
@@ -263,6 +324,10 @@ src/excorr_workbench/
                   (fs_steel_papers.csv, source in fs_steel_papers.SOURCE.txt); do not edit. Source, licence
                   (CC BY 4.0) and adaptations in paper/NOTICE.txt
 mcpb/             Claude Desktop bundle: manifest, bundle pyproject, entry point, build.py
+installer/        Windows installer: build_installer.py (builds dist/ExCorrWorkbench-Setup-<version>.exe),
+                  excorr_workbench.iss (Inno Setup), constraints.txt and build-constraints.txt (the bundled
+                  versions), requirements.lock and build-requirements.lock (every file with its SHA-256),
+                  third_party_native.txt (licence texts of the native libraries the packages bundle)
 tests/
 ```
 

@@ -22,7 +22,10 @@ excludes frequent errors but not rare ones (page `limits`).
 ## The workbench
 
 The ExCorr Workbench is a local application for this table. It runs on your own computer, opens in the browser,
-and needs no account. The data file is not part of the program: it is downloaded once from the ExCorr 2.0 release
+and needs no account. Installed with the Windows installer, it opens in a window of its own (Microsoft Edge without
+address bar and tabs): closing all its windows, or the link *quit* at the bottom of a page, stops it; links to papers
+open in your default browser; and `"window": false` in the settings file `%APPDATA%\ExCorrWorkbench\config.json`
+brings back the default browser. The data file is not part of the program: it is downloaded once from the ExCorr 2.0 release
 (the only time the workbench needs the internet), or you choose a copy you already have.
 
 What this version does:
