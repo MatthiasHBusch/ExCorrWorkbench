@@ -33,5 +33,6 @@
 .cnt { font-size: 12px; }
 .cnt span { display: inline-block; margin: 0 8px 2px 0; }
 .cnt span i { font-style: normal; color: var(--muted); }
-table.drows td.ie { width: 46px; text-align: right; font-weight: 600; white-space: nowrap; }
+table.drows td.ie { width: 56px; text-align: right; font-weight: 600; white-space: nowrap; }
+table.drows td.ie .small { font-weight: 400; }
 table.drows td.ie.acc { color: var(--bad); }

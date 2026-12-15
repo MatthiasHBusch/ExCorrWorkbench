@@ -21,15 +21,15 @@
     { k: "duration_h", label: "t h" },
     { k: "pH", label: "pH" },
     { k: "Method", label: "Method" },
-    { k: "eff", label: "" },              // IP or IE, as chosen in the header (EXR.scale)
+    { k: "eff", label: "" },              // IP with IE in brackets
     { k: "Year", label: "Year" },
     { k: "DOI", label: "DOI" }
   ];
 
   function blank() {
-    // effMin / effMax: the efficiency range, in the scale effScale it was entered in (IP or IE)
+    // effMin / effMax: the efficiency range, in IP
     return { df: "all", facets: {}, text: "", doi: "", sid: "", yearMin: "", yearMax: "", effMin: "", effMax: "",
-      effScale: EXR.scale(), structures: null };
+      structures: null };
   }
   function spec(f) {
     f = f || F;
@@ -39,26 +39,15 @@
       if (v.length) facets[k] = v;
     });
     var s = { df: f.df, facets: facets, text: f.text, doi: f.doi, sid: f.sid, year: [f.yearMin, f.yearMax] };
-    if (f.effMin !== "" || f.effMax !== "") s[f.effScale === "IP" ? "ip" : "ie"] = [f.effMin, f.effMax];
+    if (f.effMin !== "" || f.effMax !== "") s.ip = [f.effMin, f.effMax];
     if (f.structures) s.structures = f.structures;
     return s;
   }
-  /* a bound of the efficiency range in the other scale, so that a switch keeps the same rows */
-  function convertBound(v, to) {
+  /* a bound of an efficiency range given in IE (filters stored by an older page), in IP: the same rows */
+  function ipBound(v) {
     if (v === "" || v == null || isNaN(v)) return "";
-    var x = to === "IP" ? EXR.ipOf(+v) : EXR.ieOf(+v);
-    return String(Math.round(x * 1e4) / 1e4);
+    return String(Math.round(EXR.ipOf(+v) * 1e4) / 1e4);
   }
-  document.addEventListener("exr-scale", function (e) {
-    var to = e.detail;
-    if (F.effScale !== to) {
-      F.effMin = convertBound(F.effMin, to); F.effMax = convertBound(F.effMax, to); F.effScale = to;
-    }
-    if (view.sort === "IE" || view.sort === "IP") view.sort = to;
-    if (!META || !META.data) return;
-    renderFilters(); apply(true);
-    if (view.sel) showDetail(view.sel);
-  });
 
   /* ---------------------------------------------------------------- linked with the map (map.js)
      The map stores a selection as {keys: [InChIKey, ...], filters: <its filter spec>} in sessionStorage
@@ -89,13 +78,10 @@
     });
     f.text = str(s.text); f.doi = str(s.doi); f.sid = str(s.sid);
     f.yearMin = str(year[0]); f.yearMax = str(year[1]);
-    var eff = s.ip ? ["IP", s.ip] : s.ie ? ["IE", s.ie] : null;
-    if (eff) {
-      f.effScale = eff[0]; f.effMin = str(eff[1][0]); f.effMax = str(eff[1][1]);
-      if (f.effScale !== EXR.scale()) {             // shown in the chosen scale, same rows
-        f.effMin = convertBound(f.effMin, EXR.scale()); f.effMax = convertBound(f.effMax, EXR.scale());
-        f.effScale = EXR.scale();
-      }
+    if (s.ip) {
+      f.effMin = str(s.ip[0]); f.effMax = str(s.ip[1]);
+    } else if (s.ie) {                               // a range in IE: the same rows in IP
+      f.effMin = ipBound(str(s.ie[0])); f.effMax = ipBound(str(s.ie[1]));
     }
     return f;
   }
@@ -176,10 +162,9 @@
     h.push('<h4>DOI</h4><input type="search" id="f-doi" placeholder="substring" style="width:100%">');
     h.push('<h4>sample_id</h4><input type="search" id="f-sid" placeholder="e.g. M0381" style="width:100%">');
     h.push('<h4>Year</h4><div class="range"><input type="number" id="f-y0" placeholder="from"> – <input type="number" id="f-y1" placeholder="to"></div>');
-    var sc = EXR.scale();
-    h.push('<h4 title="' + esc(EXR.SCALES[sc].title) + '">' + (sc === "IP" ? "IP" : "IE (%)") +
+    h.push('<h4 title="' + esc(EXR.SCALES.IP.title) + '">IP' +
       '</h4><div class="range"><input type="number" id="f-i0" placeholder="min" step="any"> – <input type="number" id="f-i1" placeholder="max" step="any"></div>' +
-      (sc === "IP" ? '<div class="small muted">1 = 90 %, 2 = 99 %; 0 = no effect</div>' : ""));
+      '<div class="small muted">1 = IE 90 %, 2 = IE 99 %; 0 = no effect, below 0 = accelerator</div>');
     FACETS.forEach(function (fc) {
       h.push("<h4>" + esc(fc.label) + ' <a href="#" class="small" data-clear="' + fc.key + '">clear</a></h4><div class="facet" id="facet-' +
         fc.key + '"><input type="search" placeholder="find" data-ff="' + fc.key + '"><div class="fl"></div></div>');
@@ -198,7 +183,6 @@
     }
     bind("f-text", "text"); bind("f-doi", "doi"); bind("f-sid", "sid");
     bind("f-y0", "yearMin"); bind("f-y1", "yearMax"); bind("f-i0", "effMin"); bind("f-i1", "effMax");
-    F.effScale = sc;
     Array.prototype.forEach.call(document.querySelectorAll("[data-clear]"), function (a) {
       a.onclick = function (e) { e.preventDefault(); F.facets[a.dataset.clear] = {}; apply(); };
     });
@@ -252,8 +236,9 @@
       case "IUPAC": return '<span title="' + esc(r.smiles) + '">' + esc(r.IUPAC || r.smiles) + "</span>";
       case "conc_mM": return esc(r.conc);
       case "eff": {
-        var s = EXR.scale(), other = s === "IP" ? "IE" : "IP";
-        return '<b title="' + esc(EXR.SCALES[other].label + " " + EXR.fmtEff(r[other], other)) + '">' + esc(EXR.fmtEff(r[s], s)) + "</b>";
+        if (r.IP == null || isNaN(r.IP)) return "";
+        return "<b>" + esc(EXR.fmtEff(r.IP, "IP")) + '</b> <span class="muted nowrap" title="IE as printed">(' +
+          esc(EXR.fmtEff(r.IE, "IE")) + ")</span>";
       }
       case "DOI": return '<span class="small">' + esc(r.DOI) + "</span>";
       default: return esc(fmt(r[k]));
@@ -262,10 +247,9 @@
   function renderTable(rows, total) {
     var p0 = view.page * PAGE;
     var h = ['<table class="grid" id="btable"><thead><tr>'];
-    var sc = EXR.scale();
     COLS.forEach(function (c) {
-      var key = c.k === "eff" ? sc : c.k, label = c.k === "eff" ? EXR.SCALES[sc].label : c.label;
-      var title = c.k === "eff" ? EXR.SCALES[sc].title : c.title;
+      var key = c.k === "eff" ? "IP" : c.k, label = c.k === "eff" ? "IP (IE)" : c.label;
+      var title = c.k === "eff" ? EXR.SCALES.IP.title + "; in brackets the efficiency IE in percent as printed" : c.title;
       var cls = c.nosort ? "" : "sortable" + (view.sort === key ? (view.desc ? " sorted-desc" : " sorted-asc") : "");
       h.push('<th class="' + cls + '" data-k="' + key + '"' + (title ? ' title="' + esc(title) + '"' : "") + ">" + esc(label) + "</th>");
     });

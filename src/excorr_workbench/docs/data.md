@@ -19,8 +19,8 @@ concentration: these are not independent measurements.
 
 ## IP and IE
 
-The workbench shows values as **IP**, the inhibition power, by default, and as IE on request (the switch IP / IE at
-the top of every page; the agent tools give both):
+The workbench shows values as **IP**, the inhibition power, with IE in brackets beside it where that helps (the
+agent tools give both):
 
     IP = -log10(1 - IE/100)
 

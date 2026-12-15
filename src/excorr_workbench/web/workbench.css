@@ -7,12 +7,5 @@ nav#nav a.active { background: var(--accent-bg); font-weight: 600; }
            border-radius: 6px; }
 .chooser h2 { margin-top: 0; font-size: 18px; }
 .warn { color: var(--bad, #b00020); }
-/* switch of the efficiency scale (IP / IE) in the header */
-#scale { display: flex; align-items: center; gap: 2px; margin-left: 10px; }
-#scale .muted { margin-right: 4px; }
-#scale button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; }
-#scale button:first-of-type { border-radius: 4px 0 0 4px; }
-#scale button:last-of-type { border-radius: 0 4px 4px 0; border-left: none; }
-#scale button.on { background: var(--accent-bg); font-weight: 600; }
 /* a selection made on another page (the map) that filters this one */
 .selnote { margin: 4px 0 6px; padding: 5px 7px; border-radius: 4px; background: var(--accent-bg); font-size: 12px; }

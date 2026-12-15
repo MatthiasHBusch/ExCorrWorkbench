@@ -80,7 +80,7 @@ DESCRIPTORS = {
 }
 
 # properties of a point, in the order the page offers them; kind tells the page how to colour by it, scale which of
-# the two efficiency scales (scale.py) a property belongs to: the page offers those of the chosen scale
+# the two efficiency scales (scale.py) a property belongs to: the page offers the IP ones and shows IE beside them
 PROPERTIES = [
     {"key": "IP_median", "label": "IP median", "unit": "", "kind": "ip", "scale": "IP",
      "description": "median inhibition power IP = -log10(1 - IE/100) of the structure's values in the chosen rows"},

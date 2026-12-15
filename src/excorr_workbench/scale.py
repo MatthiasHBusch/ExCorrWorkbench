@@ -1,7 +1,7 @@
 """Two scales for the efficiency of a value: IE, the inhibition efficiency in percent as the paper prints it, and IP,
 the inhibition power IP = -log10(1 - IE/100) on which the models of the ExCorr 2.0 paper are trained.
 
-IP is the default of the workbench; every page can switch to IE. Why IP: equal steps in IP
+The pages of the workbench show IP, with IE in brackets beside it. Why IP: equal steps in IP
 are equal factors in the remaining corrosion rate (IP 1 = 90 %, 2 = 99 %, 3 = 99.9 %), so the difference between
 95 % and 99 % counts as much as the one between 50 % and 90 %, and accelerators (negative IE, down to -4,834 % in the
 release) stay on a short negative scale instead of dwarfing everything else (IE -100 % is IP -0.30).

@@ -1,8 +1,8 @@
 # ExCorr 2.0 and the ExCorr Workbench
 
 ExCorr 2.0 is a database of corrosion inhibitors and other corrosion modulators taken from the literature. One row is
-one inhibition efficiency (IE, in percent; the workbench shows it as inhibition power IP = -log10(1 - IE/100) unless
-you switch to IE) of one compound on one metal in one medium under one set of conditions,
+one inhibition efficiency (IE, in percent; the workbench shows it as inhibition power IP = -log10(1 - IE/100), with
+IE in brackets) of one compound on one metal in one medium under one set of conditions,
 measured by one method, together with its source: the DOI of the paper and the `locator`, the place in the paper
 (table, row and column, or the sentence) where the value stands.
 
@@ -32,9 +32,9 @@ What this version does:
 
 | part | what it does |
 |---|---|
-| data view | all rows (the column DF marks the default filter), filters (compound name or SMILES, DOI, year, IP or IE, source block, base metal, alloy family, medium, method), every column of a row with its source |
+| data view | all rows (the column DF marks the default filter), filters (compound name or SMILES, DOI, year, IP, source block, base metal, alloy family, medium, method), every column of a row with its source |
 | agent link | Claude Desktop reads the data, searches structures, compares compounds inside papers and reads these pages (page `agent`) |
-| chemical space map | one point per structure, coloured by IP or IE (accelerators turn red; colour limits -900 % and 99 % by default, each can be changed or switched off), zoom, select, click for its values and sources |
+| chemical space map | one point per structure, coloured by IP (accelerators turn red; colour limits IP -1 and 2, that is IE -900 % and 99 %, by default, each can be changed or switched off), zoom, select, click for its values and sources |
 | predictions | page Predict: compounds and conditions in, a prediction with its 90 % interval and the uncertainty metrics out (distance to the measured compounds and conditions, near compounds with their values, model spread, the cross-validated error at that distance, a domain verdict); in the web app, not as an agent tool |
 | model comparison | cross-validation of models on a selection, from the command line (see the README) |
 

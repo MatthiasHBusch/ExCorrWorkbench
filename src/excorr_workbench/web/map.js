@@ -15,31 +15,16 @@
   var META = null, P = null, PROPS = {};
   var F = { df: "on", facets: {}, text: "" };     // the page's own filters
   var DV = null;                                   // filters taken over from the data view, when chosen
-  var view = { layout: "umap", color: EXR.scale() + "_median", size: false, picked: null, selection: null, selRev: 0, seq: 0,
-    share: null,                                   // optional colour: share of values >= a threshold, {scale, at}
+  var view = { layout: "umap", color: "IP_median", size: false, picked: null, selection: null, selRev: 0, seq: 0,
+    share: null,                                   // optional colour: share of values >= a threshold, {scale: "IP", at}
     lim: JSON.parse(JSON.stringify(LIM_DEFAULT)) };
-  /* the efficiency properties come in both scales (IP_median / IE_median, ...): the page offers those of the scale
-     chosen in the header and swaps a colour property for its twin when the scale changes */
-  function twin(key, s) {
+  /* the server gives the efficiency properties on both scales (IP_median / IE_median, ...): the page offers the IP
+     ones; a state stored by an older page may name an IE property or an IE threshold */
+  function toIP(key) {
     var m = /^(IP|IE)_(median|max|min)$/.exec(key || "");
-    return m ? s + "_" + m[2] : key;
+    return m ? "IP_" + m[2] : key;
   }
-  function offered(p) { return p.kind !== "text" && (!p.scale || p.scale === EXR.scale()); }
-  document.addEventListener("exr-scale", function (e) {
-    view.color = twin(view.color, e.detail);
-    var shareWasOn = !!view.share;
-    if (view.share && view.share.scale !== e.detail) view.share = { scale: e.detail, at: convertAt(view.share.at, e.detail) };
-    saveState();
-    if (!P) return;
-    if (shareWasOn) { load(); return; }            // the share's label and threshold change with the scale
-    renderBar(); redraw();
-    if (view.picked) showDetail(view.picked);
-  });
-  /* a threshold on the other scale, rounded for the input field */
-  function convertAt(at, to) {
-    var v = to === "IE" ? EXR.ieOf(at) : EXR.ipOf(at);
-    return Math.round(v * 1000) / 1000;
-  }
+  function offered(p) { return p.kind !== "text" && p.scale !== "IE"; }
   var plotEl = document.getElementById("plot");
   var plotted = false;
 
@@ -60,7 +45,7 @@
     if (s.F) F = s.F;
     DV = s.DV || null;
     view.layout = s.layout === "pca" ? "pca" : "umap";
-    view.color = twin(s.color || view.color, EXR.scale());
+    view.color = toIP(s.color || view.color);
     view.size = !!s.size;
     view.picked = s.picked || null;
     view.share = s.share && isFinite(s.share.at) ? s.share : null;
@@ -68,8 +53,8 @@
       var l = s.lim && s.lim[k];
       if (l && typeof l.ip === "number" && isFinite(l.ip)) view.lim[k] = { on: !!l.on, ip: l.ip };
     });
-    if (view.share && view.share.scale !== EXR.scale()) {
-      view.share = { scale: EXR.scale(), at: convertAt(view.share.at, EXR.scale()) };
+    if (view.share && view.share.scale !== "IP") {
+      view.share = { scale: "IP", at: Math.round(EXR.ipOf(view.share.at) * 1000) / 1000 };
     }
   }
 
@@ -167,8 +152,8 @@
       P = res[0];
       PROPS = {};
       P.properties.forEach(function (p) { PROPS[p.key] = p; });
-      view.color = twin(view.color, EXR.scale());
-      if (!PROPS[view.color] || !offered(PROPS[view.color])) view.color = EXR.scale() + "_median";
+      view.color = toIP(view.color);
+      if (!PROPS[view.color] || !offered(PROPS[view.color])) view.color = "IP_median";
       view.selection = null;
       view.selRev++;
       renderBar();
@@ -276,18 +261,20 @@
     h.push('<label>Colour <select id="m-color">' + props.map(function (p) {
       return '<option value="' + esc(p.key) + '"' + (p.key === view.color ? " selected" : "") + ">" + esc(p.label) + "</option>";
     }).join("") + "</select></label>");
-    var sc = EXR.scale();
     h.push('<label title="Colour option: the share of each structure’s values at or above a threshold you choose ' +
       '(off unless switched on)"><input type="checkbox" id="m-share"' + (view.share ? " checked" : "") +
-      "> share of values with " + esc(sc) + ' ≥ <input type="number" id="m-share-at" step="any" style="width:5.5em" ' +
-      'placeholder="threshold" value="' + (view.share ? esc(view.share.at) : "") + '">' + (sc === "IE" ? " %" : "") + "</label>");
+      '> share of values with IP ≥ <input type="number" id="m-share-at" step="any" style="width:5.5em" ' +
+      'placeholder="threshold" value="' + (view.share ? esc(view.share.at) : "") + '">' +
+      (view.share ? ' <span class="muted">(IE ≥ ' + esc(EXR.ieText(view.share.at)) + ")</span>" : "") + "</label>");
     h.push('<label><input type="checkbox" id="m-size"' + (view.size ? " checked" : "") + "> size by number of values</label>");
     var cp = PROPS[view.color];
-    if (cp && (cp.kind === "ip" || cp.kind === "ie")) {
-      h.push('<span class="lims" title="Limits of the colour scale. A value beyond a limit gets the end colour; ' +
-        'without a limit the scale reaches to the lowest or highest value shown.">colour from ' +
+    if (cp && cp.kind === "ip") {
+      var lim = view.lim;
+      h.push('<span class="lims" title="Limits of the colour scale, in IP. A value beyond a limit gets the end colour; ' +
+        'without a limit the scale reaches to the lowest or highest value shown.">colour from IP ' +
         limBox("lo", "lower limit of the colour scale") + " to " + limBox("hi", "upper limit of the colour scale") +
-        (sc === "IE" ? " %" : "") + "</span>");
+        (lim.lo.on || lim.hi.on ? ' <span class="muted">(IE ' + esc((lim.lo.on ? EXR.ieText(lim.lo.ip) : "…") + " to " +
+          (lim.hi.on ? EXR.ieText(lim.hi.ip) : "…")) + ")</span>" : "") + "</span>");
     }
     h.push('<span class="small muted" id="m-note">' + esc(colorNote()) + "</span>");
     var bar = document.getElementById("mapbar");
@@ -305,9 +292,8 @@
       if (!on) return;
       function set() {
         var v = at.value.trim() === "" ? NaN : Number(at.value);
-        var ip = EXR.scale() === "IE" ? EXR.ipOf(v) : v;
-        if (on.checked && (ip == null || !isFinite(ip))) { at.focus(); return; }     // on without a number: wait for one
-        view.lim[k] = { on: on.checked, ip: ip != null && isFinite(ip) ? ip : view.lim[k].ip };
+        if (on.checked && !isFinite(v)) { at.focus(); return; }     // on without a number: wait for one
+        view.lim[k] = { on: on.checked, ip: isFinite(v) ? v : view.lim[k].ip };
         saveState(); renderBar(); redraw();
       }
       on.onchange = set;
@@ -318,18 +304,18 @@
       var v = at.value.trim() === "" ? NaN : Number(at.value);
       if (box.checked && !isFinite(v)) { at.focus(); return; }      // on without a threshold: wait for one
       var was = view.share;
-      view.share = box.checked ? { scale: EXR.scale(), at: v } : null;
+      view.share = box.checked ? { scale: "IP", at: v } : null;
       if (view.share && (!was || view.color !== "share")) view.color = "share";
-      if (!view.share && view.color === "share") view.color = EXR.scale() + "_median";
+      if (!view.share && view.color === "share") view.color = "IP_median";
       if (JSON.stringify(was) !== JSON.stringify(view.share)) load(); else { saveState(); renderBar(); redraw(); }
     }
     box.onchange = setShare;
     at.onchange = function () { if (!box.checked && at.value.trim() !== "") box.checked = true; setShare(); };
   }
 
-  /* a limit of the colour scale: a checkbox and the number in the chosen scale */
+  /* a limit of the colour scale: a checkbox and the number in IP */
   function limBox(k, label) {
-    var l = view.lim[k], v = EXR.scale() === "IE" ? EXR.ieOf(l.ip) : l.ip;
+    var l = view.lim[k], v = l.ip;
     return '<input type="checkbox" id="m-lim-' + k + '-on" aria-label="' + esc(label) + ' on"' + (l.on ? " checked" : "") +
       '> <input type="number" id="m-lim-' + k + '" step="any" style="width:5.5em" aria-label="' + esc(label) +
       '" value="' + esc(Math.round(v * 1000) / 1000) + '"' + (l.on ? "" : ' class="off"') + ">";
@@ -338,12 +324,10 @@
   function colorNote() {
     var p = PROPS[view.color];
     if (!p) return "";
-    if (p.kind === "ip" || p.kind === "ie") {
-      var r = effRange(p), ie = p.kind === "ie";
-      var end = function (ip) {          // IE with two decimals here: 99.99 % must not read as 100 %
-        return (ie ? fmt(Math.round(EXR.ieOf(ip) * 100) / 100) + " %" : "IP " + EXR.fmtEff(ip, "IP")).replace("-", "−");
-      };
-      return (ie ? "Logarithmic colour scale (that of IP) from " : "Colour scale from ") + end(r.cmin) + " to " + end(r.cmax) +
+    if (p.kind === "ip") {
+      var r = effRange(p);
+      var end = function (ip) { return "IP " + EXR.fmtEff(ip, "IP").replace("-", "−") + " (IE " + EXR.ieText(ip) + ")"; };
+      return "Colour scale from " + end(r.cmin) + " to " + end(r.cmax) +
         ": inhibitors from dark violet (no effect) over blue and green to yellow, accelerators from dark violet into red. " +
         (r.lo || r.hi ? "Values beyond " + (r.lo && r.hi ? "the limits" : r.lo ? "the lower limit" : "the upper limit") +
           " get the end colour" + (r.lo && r.hi ? "" : "; the other end follows the values shown") + ". " :
@@ -419,35 +403,21 @@
       for (var t = 0; t <= top + 1e-9; t++) { vals.push(t); txt.push(Math.pow(10, t).toLocaleString("en")); }
       return { cmin: 0, cmax: top, tickvals: vals, ticktext: txt, value: function (v) { return Math.log(Math.max(1, v)) / Math.LN10; } };
     }
-    /* both efficiency scales are coloured on IP: equal steps of colour are equal factors of the remaining
-       corrosion rate. With IE chosen the points keep these colours (a logarithmic colour scale) and only the
-       ticks of the colour bar are in percent. */
-    if (prop.kind === "ip" || prop.kind === "ie") {
-      var r = effRange(prop), ie = prop.kind === "ie", span = r.cmax - r.cmin, vals = [], txt = [];
-      if (ie) {
-        [-99900, -9900, -900, -100, 0, 50, 90, 99, 99.9, 99.99].forEach(function (x) {
-          var t = EXR.ipOf(x);
-          if (t < r.cmin - 1e-9 || t > r.cmax + 1e-9) return;
-          if (vals.length && t - vals[vals.length - 1] < 0.055 * span) return;       // too close to the tick before
-          vals.push(t); txt.push(x.toLocaleString("en").replace("-", "−"));
-        });
-      } else {
-        var step = span <= 2 ? 0.5 : Math.max(1, Math.ceil(span / 8)), names = { "-2": " (−9,900 %)", "-1": " (−900 %)", "1": " (90 %)", "2": " (99 %)", "3": " (99.9 %)" };
-        for (var t = Math.ceil(r.cmin / step - 1e-9) * step; t <= r.cmax + 1e-9; t += step) {
-          var q = Math.round(t * 10) / 10;
-          vals.push(q); txt.push(String(q).replace("-", "−") + (names[String(q)] || ""));
-        }
-      }
+    /* efficiencies are coloured on IP: equal steps of colour are equal factors of the remaining corrosion rate.
+       The ticks carry the IE in brackets. */
+    if (prop.kind === "ip") {
+      var r = effRange(prop), span = r.cmax - r.cmin, vals = [], txt = [];
+      var step = span <= 2 ? 0.5 : Math.max(1, Math.ceil(span / 8));
+      for (var t = Math.ceil(r.cmin / step - 1e-9) * step; t <= r.cmax + 1e-9; t += step) vals.push(Math.round(t * 10) / 10);
       if (vals.length < 2) {                         // a narrow range between the usual ticks: five even steps
-        vals = []; txt = [];
-        for (var k = 0; k <= 4; k++) {
-          var u = r.cmin + span * k / 4;
-          vals.push(u);
-          txt.push((ie ? fmt(+EXR.ieOf(u).toPrecision(4)) : fmt(Math.round(u * 100) / 100)).replace("-", "−"));
-        }
+        vals = [];
+        for (var k = 0; k <= 4; k++) vals.push(Math.round((r.cmin + span * k / 4) * 100) / 100);
       }
+      vals.forEach(function (q) {
+        txt.push(String(q).replace("-", "−") + (q === 0 ? "" : " (" + EXR.ieText(q) + ")"));
+      });
       return { cmin: r.cmin, cmax: r.cmax, colorscale: diverging(-r.cmin / span), tickvals: vals, ticktext: txt,
-        value: ie ? function (v) { return EXR.ipOf(v); } : function (v) { return v; } };
+        value: function (v) { return v; } };
     }
     return { cmin: 0, cmax: 100, ticksuffix: prop.kind === "share" ? " %" : "", value: function (v) { return v; } };
   }
@@ -664,11 +634,14 @@
   }
 
   function props(d) {
-    var s = d.summary, sc = EXR.scale(), pct = function (v) { return v == null ? "—" : fmt(Math.round(v * 10) / 10) + " %"; };
-    var eff = function (k) { var v = s[sc + "_" + k]; return v == null ? "—" : EXR.fmtEff(v, sc); };
+    var s = d.summary, pct = function (v) { return v == null ? "—" : fmt(Math.round(v * 10) / 10) + " %"; };
+    var eff = function (k) {            // IP, and the same value as IE in brackets (as the hover of the point does)
+      var v = s["IP_" + k];
+      return v == null ? "—" : EXR.fmtEff(v, "IP") + " (IE " + EXR.fmtEff(EXR.ieOf(v), "IE") + ")";
+    };
     var list = [
       ["values", d.n_rows + (d.n_rows_all !== d.n_rows ? " of " + d.n_rows_all + " in the release" : "")],
-      ["papers", s.n_papers], [sc + " median", eff("median")], [sc + " max", eff("max")], [sc + " min", eff("min")],
+      ["papers", s.n_papers], ["IP median", eff("median")], ["IP max", eff("max")], ["IP min", eff("min")],
       ["main base metal", s.main_metal], ["base metals tested", s.metals]
     ];
     if (view.share && s.share !== undefined && PROPS.share) list.splice(5, 0, [PROPS.share.label, pct(s.share)]);
@@ -686,13 +659,13 @@
   }
 
   function rows(d) {
-    var sc = EXR.scale(), other = sc === "IP" ? "IE" : "IP";
-    var h = ["<h4>Values (" + EXR.SCALES[sc].label + "), highest first" + (d.truncated ? " (first " + d.rows.length + " of " + d.n_rows + ")" : "") +
+    var h = ["<h4>Values (IP, with IE in brackets), highest first" + (d.truncated ? " (first " + d.rows.length + " of " + d.n_rows + ")" : "") +
       '</h4><table class="drows">'];
     d.rows.forEach(function (r) {
       var what = [r.material, r.medium, r.conc, r.method, r.T != null ? fmt(r.T) + " °C" : ""].filter(function (x) { return x; });
-      h.push('<tr><td class="ie' + (r.IE != null && r.IE < 0 ? " acc" : "") + '" title="' + esc(EXR.SCALES[other].label + " " +
-        EXR.fmtEff(r[other], other)) + '">' + esc(r[sc] == null ? "—" : EXR.fmtEff(r[sc], sc)) +
+      h.push('<tr><td class="ie' + (r.IE != null && r.IE < 0 ? " acc" : "") + '">' +
+        esc(r.IP == null ? "—" : EXR.fmtEff(r.IP, "IP")) +
+        (r.IE == null ? "" : '<div class="small muted">(' + esc(EXR.fmtEff(r.IE, "IE")) + ")</div>") +
         "</td><td>" + esc(what.join(" · ")) + '<div class="small muted"><span class="mono">' + esc(r.sample_id) + "</span>" +
         (r.default_filter ? "" : " (outside the default filter)") + " · " + (r.DOI ? EXR.doiLink(r.DOI) : "no DOI") +
         (r.locator ? " · " + esc(r.locator) : "") + "</div></td></tr>");

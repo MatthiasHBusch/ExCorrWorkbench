@@ -11,17 +11,17 @@ use it through MCP.
 
 ## Data view and map
 
-- Values are shown as inhibition power IP = -log10(1 - IE/100) by default (1 = 90 %, 2 = 99 %, 0 = no effect,
-  negative = accelerator; IE capped at 99.99 %), the scale the paper models on. A switch at the top of every page
-  shows IE in percent instead; the choice is remembered. The agent tools give both. No value filter by default:
+- Values are shown as inhibition power IP = -log10(1 - IE/100) (1 = 90 %, 2 = 99 %, 0 = no effect,
+  negative = accelerator; IE capped at 99.99 %), the scale the paper models on, with the efficiency IE in percent
+  in brackets beside it where that helps. The agent tools give both. No value filter by default:
   all modulators, inhibitors and accelerators; the cap is the only treatment of the values.
 - Data view: all rows of the release, filters (default filter, compound name or SMILES, DOI, sample_id, year,
-  IP or IE, source block, base metal, alloy family, medium family, method, check verdict) with counts per facet,
+  IP, source block, base metal, alloy family, medium family, method, check verdict) with counts per facet,
   sorting, paging, structure drawings, and every column of a row with its source (DOI, locator).
 - Map (chemical space): one point per structure (InChIKey) of the chosen rows, placed by a layout that is fixed per
   data build (UMAP of Morgan fingerprints, or PCA of 14 RDKit descriptors), so it does not move when the filters
-  change. Zoom, pan, box and lasso selection, hover with the name, colour by a property (IP or IE median, max, min,
-  on one colour scale in IP from IE -900 % to 99 % by default, with accelerators turning red; each of the two
+  change. Zoom, pan, box and lasso selection, hover with the name, colour by a property (IP median, max, min,
+  on one colour scale from IP -1 to 2, that is IE -900 % to 99 %, by default, with accelerators turning red; each of the two
   limits can be changed or switched off, and the scale then follows the values shown; number of values or papers; main base metal; and, only when switched on, the
   share of values at or above a threshold you choose), size by the number of values,
   PNG export. A click on a point shows the structure, its summary, counts by base metal, medium and method, and its
@@ -65,7 +65,7 @@ use it through MCP.
 ## Predictions
 
 - Page *Predict*: compounds and conditions in a table (typed, or loaded from a CSV or a SMILES list through the file
-  dialog), a choice of models, and for every row the prediction in IP or IE with its interval plus the uncertainty
+  dialog), a choice of models, and for every row the prediction in IP (IE in brackets) with its interval plus the uncertainty
   metrics: chemical distance to the measured compounds, distance in the conditions, the measured values of near
   compounds with their sources, the models' spreads and disagreement, the cross-validated error at that distance, and
   a domain verdict (inside / borderline / outside) with its rules. Results are saved as CSV through the dialog.
@@ -199,7 +199,7 @@ Where things are kept (not in the installation folder):
 
 The Edge profile `window` is a separate set of Edge settings for the workbench window only, next to (not inside) your
 own Edge profiles. Edge may sign it in with the account you use for Windows, as it can do with any new profile; it
-syncs nothing and offers no translations. It keeps, for example, the chosen scale (IP or IE). The workbench removes
+syncs nothing and offers no translations. It keeps, for example, the rows you entered on the page Predict. The workbench removes
 Edge's caches from it after each session, so it stays at a few MB (about 6 MB in our tests); it can be deleted at any
 time and is made anew.
 

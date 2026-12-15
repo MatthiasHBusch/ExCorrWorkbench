@@ -201,16 +201,12 @@ EXR.store = {
   }
 };
 
-/* ---------------------------------------------------------------- efficiency scale: IP (default) or IE
-   IP = -log10(1 - IE/100), IE capped at 99.99 % (as in the paper and scale.py). The choice is kept per browser and
-   holds on every page; a page redraws on the event "exr-scale". */
+/* ---------------------------------------------------------------- efficiency: IP, with IE beside it
+   Every page shows the inhibition power IP = -log10(1 - IE/100) (IE capped at 99.99 %, as in the paper and
+   scale.py) and, where it helps, the efficiency IE in percent in brackets beside it. */
 EXR.SCALES = {
   IP: { label: "IP", title: "inhibition power IP = −log10(1 − IE/100): 1 = 90 %, 2 = 99 %, 3 = 99.9 %; 0 = no effect, negative = accelerator" },
   IE: { label: "IE %", title: "inhibition efficiency in percent, as printed; negative = accelerator" }
-};
-EXR.scale = function () {
-  var s = EXR.store.get("exr.scale", "IP");
-  return EXR.SCALES[s] ? s : "IP";
 };
 EXR.ipOf = function (ie) {
   if (ie == null || ie === "" || isNaN(ie)) return null;
@@ -220,35 +216,16 @@ EXR.ieOf = function (ip) {
   if (ip == null || ip === "" || isNaN(ip)) return null;
   return 100 * (1 - Math.pow(10, -ip));
 };
-/* a value of the given scale (default: the chosen one) as text: IP with two decimals, IE with one and "%" */
+/* a value of the given scale (default: IP) as text: IP with two decimals, IE with one and "%" */
 EXR.fmtEff = function (v, s) {
   if (v == null || isNaN(v)) return "";
-  return (s || EXR.scale()) === "IP" ? (+v).toFixed(2) : String(Math.round(v * 10) / 10) + " %";
+  return (s || "IP") === "IP" ? (+v).toFixed(2) : String(Math.round(v * 10) / 10) + " %";
 };
-EXR.setScale = function (s) {
-  if (!EXR.SCALES[s] || s === EXR.scale()) return;
-  EXR.store.set("exr.scale", s);
-  EXR.renderScale();
-  document.dispatchEvent(new CustomEvent("exr-scale", { detail: s }));
+/* the IE of an IP as text with four significant figures ("99.99 %", "68.38 %", "−900 %"): for limits and ticks,
+   where one decimal would turn 99.99 % into 100 % */
+EXR.ieText = function (ip) {
+  var ie = EXR.ieOf(ip);
+  if (ie == null || !isFinite(ie)) return "";
+  return String(+ie.toPrecision(4)).replace("-", "−") + " %";
 };
-EXR.renderScale = function () {
-  var nav = document.getElementById("nav");
-  if (!nav) return;
-  var box = document.getElementById("scale");
-  if (!box) {
-    box = document.createElement("span");
-    box.id = "scale";
-    nav.parentNode.insertBefore(box, nav.nextSibling);
-  }
-  var s = EXR.scale();
-  box.innerHTML = '<span class="small muted">efficiency as</span>' + Object.keys(EXR.SCALES).map(function (k) {
-    return '<button type="button" data-s="' + k + '"' + (k === s ? ' class="on"' : "") + ' title="' +
-      EXR.esc(EXR.SCALES[k].title) + '">' + EXR.esc(EXR.SCALES[k].label) + "</button>";
-  }).join("");
-  Array.prototype.forEach.call(box.querySelectorAll("button"), function (b) {
-    b.onclick = function () { EXR.setScale(b.dataset.s); };
-  });
-};
-
 EXR.renderNav();
-EXR.renderScale();

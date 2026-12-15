@@ -863,7 +863,6 @@
           return EXR.api("predict/export", { path: p, result: result }).then(function (r) { message("Saved to " + r.path); });
         }).catch(function (e) { message(e.message, true); });
     };
-    document.addEventListener("exr-scale", function () { renderResults(); });
   }
 
   function run() {
@@ -889,10 +888,9 @@
 
   function effText(ip, withOther) {
     if (ip == null) return "—";
-    var sc = EXR.scale();
-    var main = sc === "IP" ? EXR.fmtEff(ip, "IP") : EXR.fmtEff(EXR.ieOf(ip), "IE");
+    var main = EXR.fmtEff(ip, "IP");
     if (!withOther) return main;
-    return main + ' <span class="muted">(' + (sc === "IP" ? "IE " + EXR.fmtEff(EXR.ieOf(ip), "IE") : "IP " + EXR.fmtEff(ip, "IP")) + ")</span>";
+    return main + ' <span class="muted">(IE ' + EXR.fmtEff(EXR.ieOf(ip), "IE") + ")</span>";
   }
 
   function predText(v) {          // [mean, lo, hi] in IP
@@ -900,11 +898,9 @@
     return "<b>" + effText(v[0]) + "</b> [" + effText(v[1]) + ", " + effText(v[2]) + "]";
   }
 
-  /* the same three values in the scale that is not chosen, for the brackets behind them: "IE 72 % [-5, 95]" beside
-     IP, "IP 0.56 [-0.02, 1.26]" beside IE */
+  /* the same three values as IE, for the brackets behind them: "IE 72 % [-5, 95]" */
   function otherText(v) {
     if (!v || v.length !== 3 || v.some(function (x) { return x == null || isNaN(x); })) return "";
-    if (EXR.scale() !== "IP") return "IP " + (+v[0]).toFixed(2) + " [" + (+v[1]).toFixed(2) + ", " + (+v[2]).toFixed(2) + "]";
     var ie = v.map(function (x) { return String(Math.round(EXR.ieOf(x)) + 0); });      // + 0: no "-0"
     return "IE " + ie[0] + " % [" + ie[1] + ", " + ie[2] + "]";
   }
@@ -932,8 +928,8 @@
   function renderResults() {
     var box = document.getElementById("results");
     if (!result) { box.innerHTML = ""; return; }
-    var sc = EXR.scale(), recs = result.records;
-    var h = ['<h2>Results <span class="small muted">(' + esc(EXR.SCALES[sc].label) + "; models: " +
+    var recs = result.records;
+    var h = ['<h2>Results <span class="small muted">(IP, with IE in brackets; models: ' +
       esc(result.models.join(", ")) + "; data build " + esc(result.build) + ")</span></h2>"];
     var calModel = (recs.map(function (r) { return metricOf(r, "calibration", "expected_abs_error"); })
       .filter(Boolean)[0] || {}).meaning || "";
@@ -1006,8 +1002,7 @@
     var p = firstModel(r);
     if (p) h.push('<p class="big">' + esc(p.name.replace(/_prediction$/, "")) + ": " + predText(p.value) +
       ' <span class="small muted">[90 % interval]</span>' +
-      ' <span class="small muted">' + esc(EXR.scale() === "IP" ? (p.context || "").replace(/\s*\(90 ?% interval\)/, "") :
-        "IP " + p.value.map(function (x) { return (+x).toFixed(2); }).join(", ")) + "</span></p>");
+      ' <span class="small muted">' + esc((p.context || "").replace(/\s*\(90 ?% interval\)/, "")) + "</span></p>");
     if (d.reasons) h.push('<ul class="reasons">' + d.reasons.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul>");
     if (r.messages && r.messages.length) {
       h.push('<div class="msgs">' + r.messages.map(function (m) {
@@ -1052,9 +1047,8 @@
   }
 
   function analogues(list) {
-    var sc = EXR.scale();
     return '<div class="sec"><h4>Near compounds and what they measured</h4><table class="ana"><thead><tr><th></th>' +
-      "<th>compound</th><th>Tanimoto</th><th>values (papers)</th><th>mean " + esc(EXR.SCALES[sc].label) + "</th><th>range</th>" +
+      "<th>compound</th><th>Tanimoto</th><th>values (papers)</th><th>mean IP (IE)</th><th>range, IP</th>" +
       "<th>level</th><th>sources</th></tr></thead><tbody>" + list.map(function (a) {
         return "<tr><td>" + '<img alt="" src="' + EXR.svgSrc(a.smiles, "s") + '"></td><td>' + esc(a.name || a.smiles) +
           "</td><td>" + a.similarity.toFixed(2) + "</td><td>" + a.values + " (" + a.papers + ")</td><td>" + effText(a.mean_ip, true) +
