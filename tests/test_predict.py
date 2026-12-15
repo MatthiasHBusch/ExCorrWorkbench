@@ -171,3 +171,216 @@ def test_any_item_gives_a_row(d):
     assert len(q) == 4 and q.loc[0, "smiles_ok"] and q.loc[0, "input_smiles"] == BTA
     assert any("could not be read" in m for m in msgs[1]) and any("could not be read" in m for m in msgs[2])
     assert not q.loc[1, "smiles_ok"] and q.loc[3, "smiles_ok"]
+
+
+# ---------------------------------------------------------------------------------------------- input help
+QUERY_COLUMNS = ["input_smiles", "isomeric_SMILES", "smiles_ok", "smiles_problem", "flat_SMILES", "inchikey",
+                 "inchikey_skeleton", "MW", "compound", "active_metal", "BaseMaterial", "Alloy", "alloy_family",
+                 "medium_family", "AggressiveComponent", "medium_conc_M", "medium_conc_basis", "conc_value", "conc_unit",
+                 "conc_mM", "conc_ppm", "conc_basis", "Temperatue_Celsius", "duration_h", "pH", "Method",
+                 "material_composition", "material_designation", "substrate_as_reported", "inputs_not_used",
+                 "conc_not_used", "log_conc_mM", "log_duration_h", "paper_group"]
+
+
+def test_an_item_without_composition_gives_the_same_query_row(d):
+    """The columns and values of build_queries before the composition field (checked once against the code of
+    HEAD 8c6554d: same frame and messages); the composition inputs are the paper's for the alloy string."""
+    from excorr_workbench.modeling.paper import alloy as palloy
+    from excorr_workbench.modeling.paper import data as pdata
+    item = {"smiles": BTA, "alloy": "mild steel", "medium": "1 M HCl", "conc": "1", "conc_unit": "mM",
+            "temperature_C": "30", "duration_h": "24", "method": "weight loss"}
+    q, msgs = predict.build_queries([item], d)
+    assert list(q.columns) == QUERY_COLUMNS
+    r = q.iloc[0]
+    assert (r.BaseMaterial, r.Alloy, r.alloy_family, r.medium_family, r.medium_conc_M, r.conc_mM, r.Method) == (
+        "Fe", "mild steel", "mild steel", "HCl", 1.0, 1.0, "weight loss")
+    assert r.material_composition == "" and r.material_designation == "" and r.substrate_as_reported == ""
+    assert msgs[0] == ["note: base metal Fe taken from the alloy 'mild steel' (the same alloy string in the training "
+                       "rows)"]
+    comp = pdata.composition_inputs(q.assign(BaseMaterial=q.BaseMaterial.astype("category")))
+    c, basis = palloy.composition_one("", "", "mild steel", "", "Fe")
+    assert basis == "typical"
+    want = [np.log10(c[e]) if e in c else np.nan for e in palloy.IN_ELEMENTS]
+    assert comp.iloc[0].to_numpy(float) == pytest.approx(np.array(want, float), nan_ok=True, rel=1e-6)
+
+
+def test_composition_alias_decimal_comma_and_fallback(d):
+    q, msgs = predict.build_queries([
+        {"smiles": BTA, "alloy": "AZ31", "composition": "Al 3,1, Zn 0,9, Mn 0,3 (wt%)"},        # 0: alias, commas
+        {"smiles": BTA, "alloy": "AZ31", "material_composition": "Al 3.1,Zn 0.9, Mn 0.3"},      # 1: unchanged
+        {"smiles": BTA, "alloy": "AZ31", "material_composition": "Al3 Zn1"},                    # 2: no analysis
+        {"smiles": BTA, "metal": "Fe", "material_composition": "C 0.2, W 1.5, Fe bal"},         # 3: W no input
+    ], d)
+    assert q.loc[0, "material_composition"] == "Al 3.1, Zn 0.9, Mn 0.3 (wt%)"
+    assert any("decimal comma" in m for m in msgs[0])
+    assert q.loc[1, "material_composition"] == "Al 3.1,Zn 0.9, Mn 0.3" and not any("comma" in m for m in msgs[1])
+    assert any("gives no analysis" in m and "C 0.2, Mn 0.5" in m and "nominal composition" in m for m in msgs[2])
+    assert any(m.startswith("note: W in the composition is not a model input") for m in msgs[3])
+    assert predict.composition_of(q.iloc[0].to_dict())[1] == "printed"
+    assert predict.composition_of(q.iloc[2].to_dict())[1] == "nominal"
+
+
+def test_check_says_what_the_models_get(d):
+    out = predict.check([
+        {"smiles": BTA, "alloy": "mild steel", "medium": "1 M HCl", "conc": "1", "conc_unit": "mM",
+         "method": "weight loss"},                                                                  # 0
+        {"smiles": BTA, "metal": "Mg", "material_composition": "Al 3,0, Zn 1,0 (wt%)",
+         "medium": "0.5 M HCl + 0.1 M NaCl", "method": "divination"},                               # 1
+        {"smiles": BTA, "alloy": "AZ31", "composition": "nonsense"},                                # 2
+        5, None, "CCO", {"smiles": ["x"], "metal": {"a": 1}, "conc": [1, 2], "pH": "acid"},         # 3-6
+    ], d)
+    assert out["rows_loaded"] and out["note"] == "" and len(out["records"]) == 7
+    a, b, c = out["records"][:3]
+    assert a["metal"] == {"value": "Fe", "how": "from the alloy 'mild steel' (the same alloy string in the training "
+                                                "rows)", "known": True}
+    assert a["composition"]["basis"] == "typical" and a["composition"]["class"] == "plain carbon steel"
+    assert a["composition"]["elements"]["C"] == pytest.approx(0.17) and a["composition"]["balance"] == "Fe"
+    assert a["medium"] == {"text": "1 M HCl", "family": "HCl", "molar": 1.0, "basis": "molar", "mixed": False,
+                           "known": True}
+    assert a["conc"]["mM"] == 1.0 and a["method"] == {"value": "weight loss", "known": True}
+    assert b["metal"]["how"] == "given" and b["composition"]["basis"] == "printed"
+    assert b["composition"]["elements"] == pytest.approx({"Al": 3.0, "Zn": 1.0, "Mg": 96.0})
+    assert any("decimal comma" in m for m in b["messages"])
+    assert b["medium"]["mixed"] and b["medium"]["family"] == "HCl" and b["medium"]["molar"] == 0.5
+    assert b["method"] == {"value": "divination", "known": False}
+    assert any("measured by 'divination'" in m for m in b["messages"])
+    assert c["metal"]["value"] == "Mg" and c["composition"]["basis"] == "nominal"
+    assert any("gives no analysis" in m for m in c["messages"])
+    for r in out["records"][3:]:
+        assert isinstance(r["messages"], list) and r["messages"]
+    import json
+    json.dumps(out, allow_nan=False)                         # no NaN: the page reads it as JSON
+    # without the training rows: fewer checks, said so
+    out = predict.check([{"smiles": BTA, "metal": "Fe", "medium": "HCl", "method": "divination"}])
+    assert not out["rows_loaded"] and "not loaded" in out["note"]
+    r = out["records"][0]
+    assert r["metal"]["known"] is None and r["method"]["known"] is None and r["medium"]["known"] is None
+    assert predict.check([], d)["records"] == []
+
+
+def test_options_from_the_rows(d):
+    o = predict.options(d)
+    assert o["ready"] and o["elements"] == predict.palloy.IN_ELEMENTS and "µM" in o["units"]
+    counts = d.BaseMaterial.astype(str).value_counts()
+    assert [m["value"] for m in o["metals"]] == [k for k in counts.index if counts[k] > 0]
+    assert all(m["rows"] == counts[m["value"]] for m in o["metals"])
+    assert {m["value"] for m in o["methods"]} == set(d.Method.astype(str)) - {"", "(none)", "other"}
+    media = {m["value"]: m for m in o["media"]}
+    assert set(media) == set(d.medium_family.astype(str)) - {"", "(none)", "other"}
+    assert media["HCl"]["molar"] and media["HCl"]["units"] == ["M", "N", "wt.%"]
+    rows_ = [m["rows"] for m in o["metals"]]
+    assert rows_ == sorted(rows_, reverse=True)
+    for e in o["media_examples"]:                           # each example reads back as its family and molarity
+        fam, mol, _, mixed = predict.harmonize.medium_parse(e["value"])
+        assert fam == e["family"] and not mixed
+        assert (mol is None and e["molar"] is None) or mol == pytest.approx(e["molar"], rel=1e-3)
+    symbols = {m.lower() for m in counts.index}             # "Cu" as an alloy string: in `material` it is the metal
+    assert {a["value"].lower() for a in o["alloys"]} == {s.lower() for s in d.Alloy.astype(str) if s} - symbols
+    assert all(a["metal"] in counts.index for a in o["alloys"])
+    static = predict.options(None)
+    assert not static["ready"] and static["alloys"] == [] and static["media_examples"] == []
+    assert all(m["rows"] is None for m in static["metals"] + static["media"])
+    assert {"M", "wt.%"} <= set({m["value"]: m for m in static["media"]}["NaCl"]["units"])
+    assert {m["value"]: m for m in static["media"]}["seawater"]["units"] == []
+
+
+# ---------------------------------------------------------------------------------------------- the material field
+def test_material_resolves_to_own_alloy_metal_or_alloy(d):
+    from excorr_workbench import materials
+    m = materials.save({"name": "My Steel", "metal": "Fe", "composition": {"C": 0.21, "Mn": 0.5, "Cr": 0.00001}})
+    own = materials.lookup()
+    items = [{"smiles": BTA, "material": "my steel"},                              # 0: own alloy (case ignored)
+             {"smiles": BTA, "material": "fe"},                                    # 1: a metal: no alloy
+             {"smiles": BTA, "material": "mild steel"},                            # 2: an alloy as printed
+             {"smiles": BTA, "material": "copper"},                                # 3: a metal's name: an alloy as printed
+             {"smiles": BTA, "material": "My Steel", "metal": "Cu", "composition": "Zn 30"}]   # 4: explicit wins
+    q, msgs = predict.build_queries(items, d, own)
+    assert q.attrs["material_kind"] == ["own", "metal", "alloy", "alloy", "own"]
+    assert (q.loc[3, "BaseMaterial"], q.loc[3, "Alloy"]) == ("Cu", "copper")       # the pure metal, as in the release
+    assert predict.composition_of(q.iloc[3].to_dict())[1] == "pure"
+    assert any("as given in this row" in x for x in msgs[4])
+    assert (q.loc[0, "BaseMaterial"], q.loc[0, "Alloy"]) == ("Fe", "My Steel")
+    assert q.loc[0, "material_composition"] == "C 0.21, Mn 0.5, Cr 0.00001, Fe bal (wt%)"
+    assert any("your alloy 'My Steel'" in x for x in msgs[0])
+    assert (q.loc[1, "BaseMaterial"], q.loc[1, "Alloy"]) == ("Fe", "")
+    assert (q.loc[2, "BaseMaterial"], q.loc[2, "Alloy"]) == ("Fe", "mild steel")
+    dd = d.copy()                                       # where "copper" is an alloy string of the rows, it stays one
+    dd["Alloy"] = dd.Alloy.astype(str).replace("Cu", "copper")
+    q2, _ = predict.build_queries([{"smiles": BTA, "material": "copper"}], dd, own)
+    assert q2.attrs["material_kind"] == ["alloy"] and (q2.loc[0, "BaseMaterial"], q2.loc[0, "Alloy"]) == ("Cu", "copper")
+    assert (q.loc[4, "BaseMaterial"], q.loc[4, "material_composition"]) == ("Cu", "Zn 30")
+    # the model's composition inputs of the own alloy are the saved values (printed), the base metal the balance
+    from excorr_workbench.modeling.paper import alloy as palloy
+    from excorr_workbench.modeling.paper import data as pdata
+    comp = pdata.composition_inputs(q.assign(BaseMaterial=q.BaseMaterial.astype("category"))).iloc[0]
+    want = {**m["composition"], "Fe": 100 - sum(m["composition"].values())}
+    for e in palloy.IN_ELEMENTS:
+        if e in want:
+            assert comp[f"in_{e}"] == pytest.approx(np.log10(max(want[e], palloy.IN_FLOOR)), abs=1e-6), e
+        else:
+            assert np.isnan(comp[f"in_{e}"]), e
+    assert predict.composition_of(q.iloc[0].to_dict()) == (pytest.approx(want), "printed")
+    # the same items through the old fields give the same frame as through `material`
+    old, _ = predict.build_queries([{"smiles": BTA, "metal": "Fe"}, {"smiles": BTA, "alloy": "mild steel"}], d)
+    new, _ = predict.build_queries([{"smiles": BTA, "material": "Fe"}, {"smiles": BTA, "material": "mild steel"}], d)
+    assert old.equals(new)
+    c = predict.check(items[:2], d, own)["records"]
+    assert c[0]["material"] == {"text": "my steel", "kind": "own"} and c[0]["composition"]["own"]
+    assert c[0]["metal"]["how"] == "your alloy 'My Steel'" and c[1]["metal"]["how"] == "no alloy given"
+
+
+def test_materials_file(tmp_path):
+    import json
+
+    from excorr_workbench import config, materials
+    config_json = config.config_dir() / "config.json"
+    config.save({"data": "x"})
+    assert materials.load() == [] and not materials.path().exists()                   # missing: no alloys
+    materials.save({"name": "A1", "metal": "iron", "composition": {"C": "0.2", "Fe": 99, "Mn": None}})
+    materials.save({"name": "a1", "metal": "Fe", "composition": {"C": 0.3}})            # same name: replaced
+    materials.save({"name": "B0", "metal": "Cu", "composition": {}})
+    assert [(m["name"], m["metal"], m["composition"]) for m in materials.load()] == [
+        ("a1", "Fe", {"C": 0.3}), ("B0", "Cu", {})]
+    assert json.loads(materials.path().read_text(encoding="utf-8"))["format"] == 1
+    assert json.loads(config_json.read_text(encoding="utf-8")) == {"data": "x"}        # config.json untouched
+    assert not list(materials.path().parent.glob("*.tmp"))
+    for bad, why in [({"name": "", "metal": "Fe"}, "name"), ({"name": "x" * 81, "metal": "Fe"}, "name"),
+                     ({"name": "a\nb", "metal": "Fe"}, "control"), ({"name": "x", "metal": "Unobtainium"}, "metal"),
+                     ({"name": "x", "metal": "Fe", "composition": {"W": 1}}, "model's elements"),
+                     ({"name": "x", "metal": "Fe", "composition": {"C": -1}}, "0 or more"),
+                     ({"name": "x", "metal": "Fe", "composition": {"C": float("inf")}}, "0 or more"),
+                     ({"name": "x", "metal": "Fe", "composition": {"Cr": 60, "Ni": 50}}, "100")]:
+        with pytest.raises(ValueError, match=why):
+            materials.save(bad)
+    materials.save({"name": "B2", "metal": "Cu", "composition": {"Zn": 30}}, replaces="B0")   # a rename
+    assert [m["name"] for m in materials.load()] == ["a1", "B2"]
+    assert materials.delete("A1") and not materials.delete("nope")
+    for bad, why in [({"name": "Fe", "metal": "Cu"}, "metal or an element"), ({"name": "iron", "metal": "Fe"}, "metal or"),
+                     ({"name": "..", "metal": "Fe"}, "letter"), ({"name": "a\u2028b", "metal": "Fe"}, "control"),
+                     ({"name": "x", "metal": "Fe", "composition": {"C": True}}, "not a number")]:
+        with pytest.raises(ValueError, match=why):
+            materials.save(bad)
+    # a damaged file of any kind reads as no alloys and never raises; it is kept when the next save replaces it
+    for text in ("{broken", '{"materials": 5}', '{"materials": {"a": 1}}', "[1, 2]", "[" * 5000, '"x"',
+                 '{"materials": [5, null, {"name": 7}]}'):
+        materials.path().write_text(text, encoding="utf-8")
+        assert materials.load() == [] and materials.lookup() == {}
+    materials.path().write_text("{broken", encoding="utf-8")
+    materials.save({"name": "after", "metal": "Fe"})
+    assert (materials.path().parent / "materials.damaged.json").read_text(encoding="utf-8") == "{broken"
+    assert [m["name"] for m in materials.load()] == ["after"]
+    materials.path().write_bytes(b"\xef\xbb\xbf" + materials.path().read_bytes())     # a byte order mark is fine
+    assert [m["name"] for m in materials.load()] == ["after"]
+    materials.path().write_text(json.dumps({"materials": [{"name": "ok", "metal": "Mg"}, {"name": 5}, "x"]}),
+                                encoding="utf-8")
+    assert [m["name"] for m in materials.load()] == ["ok"]                             # bad entries skipped
+    assert materials.composition_text({"C": 0.2, "Mn": 0.5}, "Fe") == "C 0.2, Mn 0.5, Fe bal (wt%)"
+
+
+def test_own_alloy_name_does_not_set_another_family(d):
+    """The name of an own alloy may look like an alloy of another metal: neither the family nor a message follows it."""
+    own = {"az31b": {"name": "AZ31B", "metal": "Fe", "composition": {"C": 0.2}}}
+    q, msgs = predict.build_queries([{"smiles": BTA, "material": "AZ31B"}], d, own)
+    assert (q.loc[0, "BaseMaterial"], q.loc[0, "alloy_family"]) == ("Fe", "")
+    assert predict.composition_of(q.iloc[0].to_dict())[1] == "printed"
+    assert not any("looks like" in x for x in msgs[0])

@@ -40,7 +40,9 @@ MAX_QUERIES = 500
 TABLE_FIELDS = {
     "smiles": "smiles", "isomeric_smiles": "smiles", "structure": "smiles",
     "metal": "metal", "base_metal": "metal", "basematerial": "metal",
-    "alloy": "alloy", "material": "alloy",
+    "alloy": "alloy", "material": "material",
+    "composition": "material_composition", "material_composition": "material_composition",
+    "composition_wt%": "material_composition", "composition,_wt%": "material_composition",
     "medium": "medium", "aggressivecomponent": "medium", "electrolyte": "medium",
     "medium_family": "medium_family", "medium_conc_m": "medium_conc_M", "medium_m": "medium_conc_M",   # as exported
     "conc": "conc", "concentration": "conc", "conc_value": "conc", "conc_unit": "conc_unit", "unit": "conc_unit",
@@ -223,9 +225,31 @@ class Service:
         tmp.replace(f)
         self.cal = cal
 
+    # ------------------------------------------------------------------ input help (no model needed)
+    def options(self) -> dict:
+        """Suggestion lists for the page's inputs (predict.options); ready False until the rows are loaded."""
+        from .modeling import predict
+        return clean(predict.options(self.d))
+
+    def check(self, items) -> dict:
+        """What the server reads from each item, without a model (predict.check); with fewer checks before the rows
+        are loaded."""
+        from .modeling import predict
+        if len(items) > MAX_QUERIES:
+            raise ValueError(f"At most {MAX_QUERIES} rows at once.")
+        from . import materials
+        return clean(predict.check(items, self.d, materials.lookup()))
+
+    def known_metals(self) -> set:
+        """The base metals of the training rows (empty before they are loaded)."""
+        from .modeling import predict
+        voc = predict.vocabulary(self.d)
+        return set(voc["metals"]) if voc else set()
+
     # ------------------------------------------------------------------ predicting
     def predict(self, items, names) -> dict:
         """Records of uncertainty.assess for the items (dicts of predict.build_queries' fields)."""
+        from . import materials
         from .modeling import predict, uncertainty
         names = [n for n in names if n in self.models]
         if not items:
@@ -233,12 +257,19 @@ class Service:
         if len(items) > MAX_QUERIES:
             raise ValueError(f"At most {MAX_QUERIES} compounds at once.")
         labels = [str(it.get("name") or "") for it in items]
-        q, msgs = predict.build_queries([{k: v for k, v in it.items() if k != "name"} for it in items], self.d)
+        q, msgs = predict.build_queries([{k: v for k, v in it.items() if k != "name"} for it in items], self.d,
+                                        materials.lookup())
         recs = uncertainty.assess(q, models={n: self.models[n] for n in names}, calibration=self.cal,
                                   reference=self.ref)
-        for r, m, lab in zip(recs, msgs, labels):
+        for k, (r, m, lab) in enumerate(zip(recs, msgs, labels)):
             r["messages"] = m + r.get("messages", [])
             r["name"] = lab
+            if isinstance(r.get("query"), dict):          # the composition as read (exported, read back by a table)
+                row = q.iloc[k].to_dict()
+                basis = predict.composition_of(row)[1]
+                own = q.attrs["material_kind"][k] == "own" and basis == "printed"
+                r["query"].update(material_composition=row["material_composition"] or None,
+                                  composition_basis="own alloy" if own else basis)
         return clean({"build": self.build, "models": names, "calibrated": self.cal is not None,
                       "domain_rules": uncertainty.DOMAIN_RULES, "records": recs})
 
@@ -310,7 +341,9 @@ def export_rows(result: dict) -> list[dict]:
     for r in result.get("records", []):
         q = r.get("query") or {}
         row = {"name": r.get("name", ""), "smiles": q.get("input_smiles"), "base_metal": q.get("BaseMaterial"),
-               "alloy": q.get("Alloy"), "medium_family": q.get("medium_family"), "medium_M": q.get("medium_conc_M"),
+               "alloy": q.get("Alloy"), "composition": q.get("material_composition"),
+               "composition_basis": q.get("composition_basis"),
+               "medium_family": q.get("medium_family"), "medium_M": q.get("medium_conc_M"),
                "conc_mM": q.get("conc_mM"), "T_C": q.get("Temperatue_Celsius"), "time_h": q.get("duration_h"),
                "pH": q.get("pH"), "method": q.get("Method"),
                "verdict": (r.get("domain") or {}).get("verdict"),

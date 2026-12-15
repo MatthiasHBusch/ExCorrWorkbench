@@ -27,13 +27,20 @@
     (R2 inside cells 0.16 for new papers and new compounds). Read every prediction together with its metrics.</p>
   <section class="prep" id="prep"><p class="small muted">Loading…</p></section>
   <h2>Compounds and conditions</h2>
-  <p class="small muted">One row per prediction. Base metal (Fe, Cu, Mg …) and/or the alloy as printed (mild steel,
-    AZ31B, brass …: the base metal is then looked up); medium as printed (1 M HCl, 3.5 wt.% NaCl …); concentration with
-    its unit (mM, M, µM, ppm, mg/L, g/L, wt%). Empty fields are allowed; the metrics then say what is missing.</p>
+  <p class="small muted">One row per prediction. Material: pick one of your alloys, a metal (Fe, Cu, Mg …: no alloy
+    given) or an alloy of the training rows from the list (the base metal stands beside each), or type an alloy as
+    printed (mild steel, AZ31B, brass …: base metal and composition are then looked up). "New alloy…" in the list (or
+    the button +) saves an alloy of your own with its composition in wt%; it can then be picked like the others.
+    Medium as printed (1 M HCl, 3.5 wt.% NaCl …: one family and its strength, additives are not model inputs; the
+    button … builds it); concentration with its unit (mM, M, µM, ppm, mg/L, g/L, wt%). The method usually changes a
+    prediction little and can be left empty. The line under each row shows what the models will get. Empty
+    fields are allowed; the metrics then say what is missing.</p>
   <div class="qwrap"><table class="qtab" id="qtab"></table></div>
+  <div id="dls" hidden></div>
+  <p class="small muted" id="q-note"></p>
   <p class="actions">
     <button id="q-add">+ row</button>
-    <button id="q-load" title="a CSV or Excel table (columns SMILES, metal, alloy, medium, conc, conc_unit, temperature_C, duration_h, pH, method, name) or a list of SMILES">Load a table…</button>
+    <button id="q-load" title="a CSV or Excel table (columns SMILES, material or alloy, metal, composition, medium, conc, conc_unit, temperature_C, duration_h, pH, method, name) or a list of SMILES">Load a table…</button>
     <button id="q-example">Example</button>
     <button id="q-clear">Clear</button>
     <span class="grow"></span>

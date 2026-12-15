@@ -25,6 +25,39 @@ table.qtab th { font-size: 12px; font-weight: 600; text-align: left; padding: 3p
 table.qtab td { padding: 2px 3px; border-bottom: 1px solid var(--line2); }
 table.qtab input { width: 100%; box-sizing: border-box; font-size: 12px; padding: 2px 4px; }
 table.qtab td.x button { padding: 0 6px; }
+table.qtab tr.q:has(+ tr.readas:not([hidden])) > td { border-bottom: 0; }
+table.qtab tr.readas > td { padding: 0 4px 3px; font-size: 11px; color: var(--muted); }
+table.qtab tr.readas .lab { font-style: italic; }
+table.qtab tr.readas .msgs { margin-top: 1px; }
+table.qtab .withb { display: flex; gap: 2px; }
+table.qtab .withb input { flex: 1; min-width: 0; }
+table.qtab button.bld { padding: 0 4px; font-size: 11px; line-height: 1; }
+
+/* the list of the material field: name, base metal, what it is */
+.cb-list { position: absolute; z-index: 25; background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
+           box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15); max-height: 320px; overflow-y: auto; font-size: 12px; }
+.cb-list .cb-head { padding: 4px 8px 2px; font-weight: 600; color: var(--muted); background: #fafafa; }
+.cb-list .cb-head.more { font-weight: normal; font-style: italic; background: none; }
+.cb-list .cb-opt { display: grid; grid-template-columns: minmax(120px, 1fr) 34px minmax(90px, auto); gap: 8px;
+                   padding: 2px 8px; cursor: pointer; }
+.cb-list .cb-opt .mt { font-weight: 600; }
+.cb-list .cb-opt .in { color: var(--muted); }
+.cb-list .cb-opt.act, .cb-list .cb-opt:hover { background: var(--accent-bg); }
+.cb-list .cb-opt.new { border-top: 1px solid var(--line2); font-style: italic; }
+.cb-list .mine { font-size: 10px; color: var(--accent); }
+
+/* builders of the medium and of an own alloy: a small panel under the field */
+.builder { position: absolute; z-index: 20; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+           box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15); padding: 8px 12px; font-size: 12px; max-width: 470px; }
+.builder .bh { font-weight: 600; margin-bottom: 6px; }
+.builder .brow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.builder p { margin: 6px 0 0; }
+.builder .grid { display: grid; grid-template-columns: repeat(5, auto); gap: 3px 10px; }
+.builder .grid label { display: flex; align-items: center; gap: 4px; }
+.builder .grid span { width: 20px; text-align: right; }
+.builder .grid input { width: 54px; font-size: 12px; padding: 1px 3px; }
+.builder input[aria-invalid="true"] { border-color: var(--bad, #b00020); }
+.builder .bb { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
 .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
 /* results */

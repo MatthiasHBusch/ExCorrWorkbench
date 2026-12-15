@@ -4,6 +4,9 @@ reloaded (a page fits once per build and model, not per request).
     build_queries(items, rows=None) -> (frame, messages)   one row per item, in the format the models and
                                                            uncertainty.assess take; messages: a list of strings per
                                                            row (problems, and notes on what was derived)
+    check(items, rows=None) -> dict                        what build_queries reads from each item, without a model
+                                                           (the page's "read as" line)
+    options(rows) -> dict                                  suggestion lists for the page's inputs, from the rows
     fit(name, d, **settings) -> model                      a model fitted on every row of d (no row, no value filtered)
     save(model, path), load(path, build=None, key=None)    pickle with the build id, the model's info, the store key
                                                            and a format
@@ -23,6 +26,8 @@ reloaded (a page fits once per build and model, not per request).
 An item (dict; every field may be missing except the SMILES):
     smiles          the structure (salts and counter-ions as written; the models use the parent); one above the size
                     limit of chem.py (200 heavy atoms, 2,000 characters) is not read, with a message
+    material        one text for the page's field: the name of an own alloy (materials.py), a metal, or an alloy as
+                    printed (resolve_material); metal, alloy and material_composition given as well win over it
     metal           base metal as a symbol or name ("Fe", "iron", "Mg"), or
     alloy           an alloy as printed ("AZ31B", "mild steel", "API 5L X65", "brass"): the base metal and alloy family
                     are looked up in the training rows (the same Alloy string), else in the alloy families, else in the
@@ -35,6 +40,10 @@ An item (dict; every field may be missing except the SMILES):
                     with the build's rules (conc_convert; mass units through the molar mass of the whole formula), or
                     conc_mM directly
     temperature_C, duration_h, pH, method
+    material_composition (or composition)  the analysis in wt% as "El value" pairs ("C 0.2, Mn 0.5, Si 0.3, Fe bal
+                    (wt%)"; "(at%)" and "(ppm)" are converted), read by the paper's parse_analysis; a decimal comma
+                    between digits ("C 0,21") is read as a point. Without one, or when it gives no analysis, the
+                    composition comes from the alloy string (wording, nominal grade, class-typical, pure), with a message
 Unknown values give a message, never an exception; so do values no test can have (concentration 0, which is the
 blank, or below; duration 0 or below; a pH outside -2 to 16; a temperature outside -50 to 400 deg C: these are
 left empty, listed in the column inputs_not_used, and make the domain verdict at least borderline), a unit given twice
@@ -86,6 +95,19 @@ STRONG = {"HCl": ("acid", 1, 1), "HNO3": ("acid", 1, 1), "HClO4": ("acid", 1, 1)
 PH_TOLERANCE = 1.0     # pH units a given pH may differ from that of a strong acid or base at its strength
 PH_QUANTILES = (0.01, 0.99)
 NUM_UNIT = re.compile(r"^\s*([-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?)\s*(.*?)\s*$")
+# a decimal comma inside a composition ("C 0,21"): read as a point; "C 0.2,Mn 0.5" stays as it is
+DECIMAL_COMMA = re.compile(r"(?<=\d),(?=\d)")
+COMPOSITION_FORMAT = "C 0.2, Mn 0.5, Si 0.3, Fe bal (wt%)"
+COMPOSITION_BASIS = {      # what the composition inputs come from (the paper's alloy.composition_one)
+    "printed": "the composition as entered",
+    "wording": "the contents stated in the alloy name",
+    "nominal": "the nominal composition of the named grade",
+    "typical": "the typical composition of the alloy class",
+    "pure": "the base metal as pure, every other element missing",
+    "none": "nothing: every element missing",
+}
+# the concentration units the page offers (all converted by the build's conc_convert)
+UNITS = ["mM", "M", "µM", "ppm", "mg/L", "g/L", "wt%"]
 
 
 # ================================================================================================ query rows
@@ -201,14 +223,87 @@ def _base_of_alloy(alloy: str, voc) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def _one(item: dict, voc) -> tuple[dict, list[str]]:
+def composition_of(r) -> tuple[dict, str]:
+    """(element -> wt%, basis) the composition inputs of a query row are made from: the paper's composition_one with
+    the arguments composition_inputs gives it (an empty base metal is "(none)", as the categorical inputs have it)."""
+    base = _str(r.get("BaseMaterial")) or "(none)"
+    c, basis = palloy.composition_one(_str(r.get("material_composition")), _str(r.get("material_designation")),
+                                      _str(r.get("Alloy")), _str(r.get("substrate_as_reported")), base)
+    return ({} if c is None else c), basis
+
+
+def composition_messages(r) -> list[str]:
+    """What a query row with a composition text should be told: the text gives no analysis (and what is used
+    instead), or it names elements that are not model inputs."""
+    comp = _str(r.get("material_composition"))
+    if not comp:
+        return []
+    c, basis = composition_of(r)
+    if basis != "printed":
+        return [f"the composition {comp!r} gives no analysis the model can read (give element and value pairs in "
+                f"wt%, such as {COMPOSITION_FORMAT!r}); used instead: {COMPOSITION_BASIS[basis]}"]
+    other = [e for e in c if e not in palloy.IN_ELEMENTS and e not in palloy.RARE_EARTH and e in palloy.SYMBOLS]
+    if other:
+        return [f"note: {', '.join(other)} in the composition {'is' if len(other) == 1 else 'are'} not a model input "
+                f"(the model has {len(palloy.IN_ELEMENTS)} elements)"]
+    return []
+
+
+def _own_text(m: dict) -> str:
+    """An own alloy's composition as the analysis parse_analysis reads (materials.composition_text)."""
+    from .. import materials
+    return materials.composition_text(m["composition"], m["metal"])
+
+
+def resolve_material(item: dict, voc=None, own: dict | None = None) -> tuple[dict, str, str]:
+    """(item, kind, note): the field `material` (one text: an alloy or a metal) turned into the fields metal, alloy
+    and material_composition. Rules, the first that applies:
+        own     the name of a saved own alloy (own: name in lower case -> {name, metal, composition}): its base
+                metal, its name as the alloy and its composition as the analysis "C 0.2, Mn 0.5, Fe bal (wt%)"
+        metal   the element symbol of a base metal (of the training rows; without them, of METAL_NAMES): the base
+                metal only, no alloy and no composition ("Fe": some iron or steel, nothing known about it)
+        alloy   anything else, a metal's name included: the alloy as printed (the base metal is looked up as for
+                the field alloy; "iron", "copper" read as the pure metal, as in the release)
+    Fields given explicitly (metal, alloy, material_composition / composition) win over what `material` gives, so
+    old tables, saved rows and API calls read as before. Without `material` the item is returned unchanged (kind "")."""
+    mat = _str(item.get("material"))
+    if not mat:
+        return item, "", ""
+    it = dict(item)
+    has = lambda *keys: any(_str(it.get(k)) for k in keys)                      # noqa: E731
+    low = mat.lower()
+    m = (own or {}).get(low)
+    if m is not None:
+        if not has("metal", "base_metal", "BaseMaterial"):
+            it["metal"] = m["metal"]
+        if not has("alloy", "Alloy"):
+            it["alloy"] = m["name"]
+        saved = not has("material_composition", "composition")
+        if saved:
+            it["material_composition"] = _own_text(m)
+        return it, "own", (f"note: your alloy {m['name']!r} (base metal {m['metal']}, composition "
+                           f"{'as saved' if saved else 'as given in this row, not the saved one'})")
+    metals = voc["metals"] if voc else set(METAL_NAMES.values())
+    sym = mat[:1].upper() + mat[1:].lower() if len(mat) <= 2 else ""
+    if sym in metals:
+        if not has("metal", "base_metal", "BaseMaterial"):
+            it["metal"] = sym
+        return it, "metal", ""
+    if not has("alloy", "Alloy"):
+        it["alloy"] = mat
+    return it, "alloy", ""
+
+
+def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
     msg = []
     unused = []                       # values given but not used (unreadable or impossible): they lower the verdict
 
     def drop(text):
         msg.append(text)
         unused.append(text)
-    it = {k: v for k, v in item.items()}
+    it, kind, note = resolve_material({k: v for k, v in item.items()}, voc, own)
+    if note:
+        msg.append(note)
     smiles = _str(it.get("smiles", it.get("SMILES", it.get(pdata.STRUCT, ""))))
     too_large = chem.size_problem(smiles)          # before RDKit canonicalises it (see chem.py)
     info = harmonize.mol_info(smiles) if smiles and not too_large else harmonize.mol_info("")
@@ -237,10 +332,12 @@ def _one(item: dict, voc) -> tuple[dict, list[str]]:
         if not metal and base:
             metal = base
             msg.append(f"note: base metal {base} taken from the alloy {alloy!r} ({how})")
-        elif metal and base and base != metal:
+        elif metal and base and base != metal and kind != "own":          # an own alloy has its own metal
             msg.append(f"the alloy {alloy!r} looks like {base} ({how}), but the base metal given is {metal}")
         elif not base and not metal:
             msg.append(f"alloy {alloy!r} not recognised; give the base metal")
+        if kind == "own" and base != metal:           # the name of an own alloy says nothing about another metal
+            fam = ""
         family = family or fam
     if not metal:
         msg.append("no base metal given")
@@ -351,41 +448,243 @@ def _one(item: dict, voc) -> tuple[dict, list[str]]:
                 msg.append(f"the data hold no rows measured by {method!r}")
     r["Method"] = method
     msg += ph_problems(r["pH"], mfam, molar, metal, voc)
-    for c in ("material_composition", "material_designation", "substrate_as_reported"):
+    # ---- composition (an analysis "C 0.2, Mn 0.5, ..."; "composition" is read as well)
+    comp = _str(it.get("material_composition")) or _str(it.get("composition"))
+    fixed = DECIMAL_COMMA.sub(".", comp)
+    if fixed != comp:
+        msg.append(f"note: decimal comma read as a point in the composition: {fixed!r}")
+        comp = fixed
+    r["material_composition"] = comp
+    for c in ("material_designation", "substrate_as_reported"):
         r[c] = _str(it.get(c))
+    if comp:
+        msg += composition_messages(r)
     r["inputs_not_used"] = " | ".join(unused)          # the domain verdict names them (uncertainty._domain)
     r["conc_not_used"] = bool(cbasis == "unit_conflict" or (_str(conc) and mM is None and ppm is None))
     return r, msg
 
 
-def build_queries(items, rows: pd.DataFrame | None = None) -> tuple[pd.DataFrame, list[list[str]]]:
+def build_queries(items, rows: pd.DataFrame | None = None,
+                  materials: dict | None = None) -> tuple[pd.DataFrame, list[list[str]]]:
     """Query rows in the frame format of rows.load() (the columns the models and uncertainty.assess read) and the
-    messages per row. rows: the training rows, to look up alloys and to say which values the data do not hold."""
+    messages per row. rows: the training rows, to look up alloys and to say which values the data do not hold.
+    materials: the user's own alloys (materials.lookup()) for the field `material` (resolve_material); which rule
+    applied per row is in q.attrs["material_kind"] ("own", "metal", "alloy" or "")."""
     if isinstance(items, dict):
         items = [items]
     if isinstance(items, pd.DataFrame):
         items = items.to_dict("records")
     voc = vocabulary(rows)
-    recs, msgs = [], []
+    recs, msgs, kinds = [], [], []
     for item in items:
         if isinstance(item, str):                     # a bare SMILES
             item = {"smiles": item}
+        kind = ""
         try:
-            r, m = _one(dict(item), voc)
+            r, m = _one(dict(item), voc, materials)
+            kind = resolve_material(dict(item), voc, materials)[1]
         except (Exception, SystemExit) as e:          # noqa: BLE001 - one bad row gives a message, never an exception
             r, _ = _one({}, voc)
             m = [f"this row could not be read ({type(e).__name__}: {e})"]
         recs.append(r)
         msgs.append(m)
+        kinds.append(kind)
     q = pd.DataFrame(recs)
     for c in ("conc_mM", "conc_ppm", "Temperatue_Celsius", "duration_h", "pH", "medium_conc_M", "MW"):
         q[c] = pd.to_numeric(q[c], errors="coerce")
     q["log_conc_mM"] = np.log10(q.conc_mM.where(q.conc_mM > 0))
     q["log_duration_h"] = np.log10(q.duration_h.where(q.duration_h > 0))
     q["paper_group"] = "query"
+    q.attrs["material_kind"] = kinds
     if rows is not None:
         q.attrs["build"] = rows.attrs.get("build", "unknown")
     return q, msgs
+
+
+# ================================================================================================ input help
+NOT_A_VALUE = ("", "(none)", "other", "nan")
+_OPTIONS: dict = {}
+
+
+def _media_units(family: str, mw, eq, has_strength: bool) -> list[str]:
+    """The strength units a medium family can be given in, so that medium_parse reads "<x> <unit> <family>" back as
+    that family with a strength: M, N (with equivalents), wt.% (with a molar mass)."""
+    out = []
+    for unit, ok in (("M", has_strength or mw is not None or eq is not None), ("N", eq is not None),
+                     ("wt.%", mw is not None)):
+        if ok:
+            fam, mol, _, mixed = harmonize.medium_parse(f"1 {unit} {family}")
+            if fam == family and mol is not None and not mixed:
+                out.append(unit)
+    return out
+
+
+def _counts(s: pd.Series) -> list[dict]:
+    vc = s.astype(str).str.strip().value_counts()
+    return [{"value": k, "rows": int(n)} for k, n in vc.items() if k not in NOT_A_VALUE and n > 0]
+
+
+def options(d: pd.DataFrame | None) -> dict:
+    """Suggestion lists for the inputs of the prediction page, most common first, from the training rows d: base
+    metals, methods, medium families (with the strength units each can be given in), printed media, alloy strings
+    with their base metal, the model's composition elements and the concentration units. Without d (rows not loaded
+    yet): ready False and only what needs no data (no row counts). Cached per frame."""
+    media_static = {fam: (mw, eq) for fam, _, mw, _, eq in harmonize.MEDIA}
+    out = {"ready": d is not None, "elements": list(palloy.IN_ELEMENTS), "units": list(UNITS),
+           "composition_format": COMPOSITION_FORMAT, "metal_names": dict(METAL_NAMES)}
+    if d is None:
+        out.update(
+            metals=[{"value": m, "rows": None} for m in sorted(set(METAL_NAMES.values()))],
+            methods=[{"value": m, "rows": None} for m in sorted(set(METHOD_NAMES.values()) | {"weight loss"})],
+            media=[{"value": f, "rows": None, "molar": mw is not None, "units": _media_units(f, mw, eq, False)}
+                   for f, (mw, eq) in media_static.items()],
+            media_examples=[], alloys=[])
+        return out
+    key = (id(d), len(d), d.attrs.get("build"))
+    if key in _OPTIONS:
+        return {**out, **_OPTIONS[key]}
+    s = lambda c: (d[c].astype(str).str.strip() if c in d.columns else pd.Series("", index=d.index))  # noqa: E731
+    fam = s("medium_family")
+    molar = pd.to_numeric(d["medium_conc_M"], errors="coerce") if "medium_conc_M" in d.columns else \
+        pd.Series(np.nan, index=d.index)
+    media = []
+    for m in _counts(fam):
+        mw, eq = media_static.get(m["value"], (None, None))
+        has = bool(molar[fam == m["value"]].notna().any())
+        media.append({**m, "molar": mw is not None, "units": _media_units(m["value"], mw, eq, has)})
+    # printed media: the most common (family, molarity) pairs, each as the most common printed string of its rows
+    # that the build's parser reads back as that pair, else "<molarity> M <family>"
+    t = pd.DataFrame({"f": fam, "m": molar.round(4), "a": s("AggressiveComponent")})
+    t = t[~t.f.isin(NOT_A_VALUE)]
+    pairs = t.groupby(["f", "m"], dropna=False).size().sort_values(ascending=False, kind="stable")
+    units = {x["value"]: x["units"] for x in media}
+    examples, seen = [], set()
+    for (f, m), n in pairs.items():
+        if len(examples) >= 40:
+            break
+        if pd.isna(m) and units.get(f):       # rows without a strength of a medium that has one: the family alone
+            text = f
+        else:
+            sel = t[(t.f == f) & ((t.m == m) if pd.notna(m) else t.m.isna())]
+            fits = []
+            for a in sel.a.value_counts().index[:10]:
+                pf, pm, _, mixed = harmonize.medium_parse(a)
+                if 0 < len(a) <= 40 and pf == f and not mixed and (
+                        (pm is None and pd.isna(m)) or
+                        (pm is not None and pd.notna(m) and abs(pm - m) <= 1e-3 * max(1, m))):
+                    fits.append(a)
+            plain = [a for a in fits if re.fullmatch(r"\d+(?:\.\d+)?\s(?:M|N|wt\.%|%)\s" + re.escape(f), a)]
+            text = (plain or (fits if pd.isna(m) else []) or [None])[0]
+        if text is None:
+            text = f if pd.isna(m) else f"{m:.4g} M {f}"
+            if pd.notna(m) and harmonize.medium_parse(text)[0] != f:
+                continue
+        if text.lower() not in seen:
+            seen.add(text.lower())
+            examples.append({"value": text, "family": f, "molar": None if pd.isna(m) else float(m), "rows": int(n)})
+    # alloy strings (case ignored, as the lookup does; the most common spelling shown) per base metal
+    a = pd.DataFrame({"a": s("Alloy"), "m": s("BaseMaterial")})
+    a = a[~a.a.isin(NOT_A_VALUE)]
+    a["k"] = a.a.str.lower()
+    a = a[~a.k.isin({m.lower() for m in set(a.m)})]     # "Fe", "Cu" as alloy strings: in `material` they mean the metal
+    spelled = a.groupby(["k", "a"]).size().sort_values(ascending=False, kind="stable").reset_index() \
+        .drop_duplicates("k").set_index("k")["a"]
+    top = a.groupby(["k", "m"]).size().sort_values(ascending=False, kind="stable").head(300)
+    alloys = [{"value": spelled[k], "metal": "" if m in NOT_A_VALUE else m, "rows": int(n)} for (k, m), n in top.items()]
+    res = {"metals": _counts(s("BaseMaterial")), "methods": _counts(s("Method")), "media": media,
+           "media_examples": examples, "alloys": alloys}
+    _OPTIONS.clear()
+    _OPTIONS[key] = res
+    return {**out, **res}
+
+
+def _val(v):
+    """A frame value as JSON gives it: NaN -> None, numpy numbers plain."""
+    if v is None or (isinstance(v, float) and np.isnan(v)):
+        return None
+    if isinstance(v, (np.floating, float)):
+        return None if not np.isfinite(v) else float(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.bool_):
+        return bool(v)
+    return v
+
+
+def _check_one(item, r: dict, msgs: list[str], voc, kind: str = "") -> dict:
+    it = item if isinstance(item, dict) else ({"smiles": item} if isinstance(item, str) else {})
+    metal, alloy = _str(r.get("BaseMaterial")), _str(r.get("Alloy"))
+    given = _str(it.get("metal", it.get("base_metal", it.get("BaseMaterial"))))
+    if not metal:
+        how = ""
+    elif given:
+        how = "given"
+    elif kind == "own":
+        how = f"your alloy {alloy!r}"
+    elif kind == "metal":
+        how = "no alloy given"
+    else:
+        how = f"from the alloy {alloy!r} ({_base_of_alloy(alloy, voc)[2]})"
+    c, basis = composition_of(r)
+    if any(e in palloy.RARE_EARTH for e in c):                # as composition_inputs: RE is the sum of the rare earths
+        c = {**c, "RE": sum(v for e, v in c.items() if e in palloy.RARE_EARTH)}
+    model = {e: round(float(c[e]), 6) for e in palloy.IN_ELEMENTS if e in c}
+    other = {e: round(float(v), 6) for e, v in c.items()
+             if e not in palloy.IN_ELEMENTS and e not in palloy.RARE_EARTH and e in palloy.SYMBOLS}
+    cls = palloy.material_class(_str(r.get("material_designation")), alloy, _str(r.get("substrate_as_reported")),
+                                metal or "(none)")[0] if basis == "typical" else None
+    medium, mfam, method = _str(r.get("AggressiveComponent")), _str(r.get("medium_family")), _str(r.get("Method"))
+    given_medium = _str(it.get("medium", it.get("AggressiveComponent")))
+    mixed = bool(harmonize.medium_parse(given_medium)[3]) if given_medium else False
+
+    def known(value, where):
+        if not value or voc is None:
+            return None
+        return value in voc["metals"] if where == "metals" else value.lower() in voc[where]
+    return {
+        "smiles": _str(r.get("input_smiles")), "smiles_ok": bool(r.get("smiles_ok")),
+        "material": {"text": _str(it.get("material")), "kind": kind},
+        "metal": {"value": metal, "how": how, "known": known(metal, "metals")},
+        "alloy": alloy, "alloy_family": _str(r.get("alloy_family")),
+        "composition": {"text": _str(r.get("material_composition")), "basis": basis,
+                        "source": "your alloy" if kind == "own" and basis == "printed" else COMPOSITION_BASIS[basis],
+                        "own": kind == "own" and basis == "printed", "class": cls, "elements": model, "other": other,
+                        "balance": metal if metal in model else ""},
+        "medium": {"text": medium if given_medium else "", "family": mfam, "molar": _val(r.get("medium_conc_M")),
+                   "basis": _str(r.get("medium_conc_basis")), "mixed": mixed, "known": known(mfam, "media")},
+        "conc": {"value": _str(r.get("conc_value")), "unit": _str(r.get("conc_unit")), "mM": _val(r.get("conc_mM")),
+                 "ppm": _val(r.get("conc_ppm")), "basis": _str(r.get("conc_basis"))},
+        "temperature_C": _val(r.get("Temperatue_Celsius")), "duration_h": _val(r.get("duration_h")),
+        "pH": _val(r.get("pH")),
+        "method": {"value": method, "known": known(method, "methods")},
+        "inputs_not_used": _str(r.get("inputs_not_used")),
+        "messages": list(msgs),
+    }
+
+
+def check(items, rows: pd.DataFrame | None = None, materials: dict | None = None) -> dict:
+    """What the models will get from each item, without any model: base metal and how it was found, alloy family,
+    the composition (element -> wt% of the model's elements, its basis, elements read that are not model inputs),
+    medium family and molarity, the concentration in mM, temperature, time, pH, method, whether each categorical value
+    is in the training rows (None without rows), and the messages of build_queries. Never raises for odd input."""
+    if isinstance(items, (dict, str)):
+        items = [items]
+    items = list(items or [])
+    voc = vocabulary(rows)
+    if not items:
+        return {"rows_loaded": voc is not None, "note": "", "records": []}
+    q, msgs = build_queries(items, rows, materials)
+    recs = q.to_dict("records")
+    out = []
+    for item, r, m, k in zip(items, recs, msgs, q.attrs["material_kind"]):
+        try:
+            out.append(_check_one(item, r, m, voc, k))
+        except (Exception, SystemExit) as e:          # noqa: BLE001 - one bad row gives a message, never an exception
+            out.append({"messages": list(m) + [f"this row could not be checked ({type(e).__name__}: {e})"]})
+    note = "" if voc is not None else (
+        "The training rows are not loaded yet: whether a metal, medium or method is in the data, the alloy strings of "
+        "the data and the pH of the training rows are not checked; ask again when the step 'training rows' is done.")
+    return {"rows_loaded": voc is not None, "note": note, "records": out}
 
 
 # ================================================================================================ models for use

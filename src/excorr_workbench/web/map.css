@@ -3,6 +3,8 @@
 .mapbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 5px 10px;
   border-bottom: 1px solid var(--line); }
 .mapbar label { display: inline-flex; gap: 4px; align-items: center; }
+.mapbar .lims { display: inline-flex; gap: 4px; align-items: center; }
+.mapbar .lims input.off { color: var(--muted); }
 .seg { display: inline-flex; }
 .seg button { border-radius: 0; margin-left: -1px; }
 .seg button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }

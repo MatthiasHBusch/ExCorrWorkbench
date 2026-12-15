@@ -196,3 +196,90 @@ def test_failed_steps_are_retried_and_late_models_fitted(ds, tmp_path, monkeypat
     assert wait(s)["ready_models"] == ["knn"]
     s.prepare(["knn", "compact"])                        # a model asked for later
     assert wait(s)["ready_models"] == ["compact", "knn"]
+
+
+def test_options_and_check_api(svc, ds, config_dir):
+    """/options and /check: from the training rows when they are loaded; before that the static lists and fewer
+    checks (a new service, nothing prepared), without waiting and without starting the preparation."""
+    app = create_app(None, "no data")
+    c = TestClient(app, base_url="http://127.0.0.1")
+    fresh = prediction.Service(ds, cache=svc.cache)
+    app.dependency_overrides[routes_predict.service] = lambda: fresh
+    o = c.get("/api/predict/options").json()
+    assert o["ready"] is False and o["alloys"] == [] and "Fe" in [m["value"] for m in o["metals"]]
+    r = c.post("/api/predict/check", json={"items": [{"smiles": "CCO", "alloy": "AZ31", "method": "divination"}]},
+               headers=H).json()
+    assert not r["rows_loaded"] and r["note"] and r["records"][0]["metal"]["value"] == "Mg"
+    assert r["records"][0]["method"]["known"] is None
+    assert fresh.d is None and not fresh.status()["preparing"]                  # nothing was started
+
+    app.dependency_overrides[routes_predict.service] = lambda: svc
+    o = c.get("/api/predict/options").json()
+    counts = svc.d.BaseMaterial.astype(str).value_counts()
+    assert o["ready"] and {m["value"]: m["rows"] for m in o["metals"]} == {k: int(n) for k, n in counts.items() if n}
+    assert o["alloys"] and all(set(a) == {"value", "metal", "rows"} for a in o["alloys"])
+    r = c.post("/api/predict/check", json={"items": [
+        {"smiles": "CCO", "alloy": "mild steel", "composition": "C 0,2, Mn 0,5", "medium": "1 M HCl",
+         "method": "divination"},
+        {"smiles": None, "metal": 7, "conc": {"x": 1}, "temperature_C": [1]}]}, headers=H)
+    assert r.status_code == 200
+    a, b = r.json()["records"]
+    assert a["metal"]["how"].startswith("from the alloy") and a["composition"]["basis"] == "printed"
+    assert a["composition"]["elements"]["C"] == 0.2 and a["method"]["known"] is False
+    assert b["messages"]
+    too_many = c.post("/api/predict/check", json={"items": [{"smiles": "C"}] * (prediction.MAX_QUERIES + 1)},
+                      headers=H)
+    assert too_many.status_code == 400
+    assert c.post("/api/predict/check", json={"items": []}).status_code == 403                  # the guard
+
+
+def test_composition_in_tables_and_results(svc, tmp_path):
+    """A composition column is read (also as material_composition), predicted with, exported and read back."""
+    f = tmp_path / "c.csv"
+    f.write_text("SMILES;alloy;composition, wt%;medium\nCCO;AZ31;Al 3,1, Zn 0,9 (wt%);NaCl\n", encoding="utf-8")
+    t = prediction.read_table(f)
+    assert t["ignored"] == [] and t["items"][0]["material_composition"] == "Al 3,1, Zn 0,9 (wt%)"
+    f2 = tmp_path / "c2.csv"
+    f2.write_text("smiles,material_composition\nCCO,C 0.2\n", encoding="utf-8")
+    assert prediction.read_table(f2)["items"][0] == {"smiles": "CCO", "material_composition": "C 0.2"}
+    res = svc.predict(t["items"] + [{"smiles": "CCO", "metal": "Fe"}], ["knn"])
+    assert res["records"][0]["query"]["material_composition"] == "Al 3.1, Zn 0.9 (wt%)"
+    assert res["records"][1]["query"]["material_composition"] is None
+    rows_ = prediction.export_rows(res)
+    assert rows_[0]["composition"] == "Al 3.1, Zn 0.9 (wt%)" and list(rows_[0]).index("composition") == 4
+    back = prediction.read_table(prediction.write_export(res, tmp_path / "out.csv"))
+    assert back["items"][0]["material_composition"] == "Al 3.1, Zn 0.9 (wt%)"
+    assert "material_composition" not in back["items"][1]
+
+
+def test_materials_api(svc, config_dir):
+    """Own alloys: listed, saved, renamed and deleted through the API; both changing routes need the header X-ExCorr
+    (the app's guard for every request that is not GET, HEAD or OPTIONS); a prediction of an own alloy exports its
+    composition with the basis "own alloy"."""
+    from excorr_workbench import materials
+    app = create_app(None, "no data")
+    app.dependency_overrides[routes_predict.service] = lambda: svc
+    c = TestClient(app, base_url="http://127.0.0.1")
+    assert c.get("/api/predict/materials").json()["materials"] == []
+    body = {"name": "my AZ31", "metal": "Mg", "composition": {"Al": 2.9, "Zn": 0.8, "Mn": 0.3}}
+    assert c.post("/api/predict/materials", json=body).status_code == 403
+    r = c.post("/api/predict/materials", json=body, headers=H)
+    assert r.status_code == 200 and r.json()["saved"]["name"] == "my AZ31"
+    assert r.json()["materials"][0]["text"] == "Mn 0.3, Al 2.9, Zn 0.8, Mg bal (wt%)"
+    assert materials.path().parent == config_dir                                      # the test's settings folder
+    assert c.post("/api/predict/materials", json={**body, "composition": {"W": 1}}, headers=H).status_code == 400
+    chk = c.post("/api/predict/check", json={"items": [{"smiles": "CCO", "material": "MY az31"}]}, headers=H).json()
+    rec = chk["records"][0]
+    assert rec["composition"]["own"] and rec["composition"]["elements"]["Al"] == 2.9 and rec["metal"]["value"] == "Mg"
+    res = svc.predict([{"smiles": "CCO", "material": "my AZ31"}, {"smiles": "CCO", "material": "Mg"}], ["knn"])
+    rows_ = prediction.export_rows(res)
+    assert rows_[0]["composition_basis"] == "own alloy" and rows_[0]["alloy"] == "my AZ31"
+    assert rows_[1]["composition_basis"] == "none" and rows_[1]["base_metal"] == "Mg"
+    r = c.post("/api/predict/materials", json={**body, "name": "AZ31 mine", "replaces": "my AZ31"}, headers=H)
+    assert [m["name"] for m in r.json()["materials"]] == ["AZ31 mine"]
+    assert c.delete("/api/predict/materials/AZ31%20mine").status_code == 403
+    assert c.delete("/api/predict/materials/AZ31%20mine", headers=H).json()["materials"] == []
+    assert c.delete("/api/predict/materials/AZ31%20mine", headers=H).status_code == 404
+    f = config_dir / "t.csv"
+    f.write_text("SMILES,material,metal\nCCO,AZ31,Mg\n", encoding="utf-8")
+    assert prediction.read_table(f)["items"][0] == {"smiles": "CCO", "material": "AZ31", "metal": "Mg"}

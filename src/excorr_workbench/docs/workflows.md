@@ -35,7 +35,9 @@ The evidence (agent or web app):
    0.4. Then `get_compound` for the closest ones with `base_metal` Mg and `medium_family` NaCl, and
    `compare_in_cells` to see how they ranked inside their papers.
 
-And the prediction (web app, page Predict): enter the SMILES and the conditions. You get the prediction with its 90 %
+And the prediction (web app, page Predict): enter the SMILES and the conditions (the material: an alloy from the
+list, a metal, or an alloy of your own saved with its composition in wt%; the method usually changes a prediction
+little and can be left empty; the line under each row shows what the models will get). You get the prediction with its 90 %
 interval from each chosen model, how far the molecule and the conditions are from the measured data, the measured
 values of near compounds with their sources, how much the models disagree, the error that predictions this far from
 their training data had in the cross-validation, and a verdict (inside, borderline, outside) with its rules. "Inside"

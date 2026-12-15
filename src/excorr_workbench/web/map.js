@@ -9,12 +9,15 @@
   var OWN_FACETS = [["BaseMaterial", "Base metal"], ["medium_family", "Medium family"], ["Method", "Method"]];
   var PALETTE = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#b279a2", "#eeca3b", "#9d755d", "#ff9da6"];
   var GREY = "#c4c7cc";
+  /* colour limits of the efficiencies, kept in IP (IE -900 % and 99 %); a limit that is switched off follows the data */
+  var LIM_DEFAULT = { lo: { on: true, ip: -1 }, hi: { on: true, ip: 2 } };
   var STATE_KEY = "exr.map";
   var META = null, P = null, PROPS = {};
   var F = { df: "on", facets: {}, text: "" };     // the page's own filters
   var DV = null;                                   // filters taken over from the data view, when chosen
   var view = { layout: "umap", color: EXR.scale() + "_median", size: false, picked: null, selection: null, selRev: 0, seq: 0,
-    share: null };                                 // optional colour: share of values >= a threshold, {scale, at}
+    share: null,                                   // optional colour: share of values >= a threshold, {scale, at}
+    lim: JSON.parse(JSON.stringify(LIM_DEFAULT)) };
   /* the efficiency properties come in both scales (IP_median / IE_median, ...): the page offers those of the scale
      chosen in the header and swaps a colour property for its twin when the scale changes */
   function twin(key, s) {
@@ -49,7 +52,7 @@
   }
   function saveState() {
     store(STATE_KEY, { F: F, DV: DV, layout: view.layout, color: view.color, size: view.size, picked: view.picked,
-      share: view.share });
+      share: view.share, lim: view.lim });
   }
   function restoreState() {
     var s = stored(STATE_KEY);
@@ -61,6 +64,10 @@
     view.size = !!s.size;
     view.picked = s.picked || null;
     view.share = s.share && isFinite(s.share.at) ? s.share : null;
+    ["lo", "hi"].forEach(function (k) {
+      var l = s.lim && s.lim[k];
+      if (l && typeof l.ip === "number" && isFinite(l.ip)) view.lim[k] = { on: !!l.on, ip: l.ip };
+    });
     if (view.share && view.share.scale !== EXR.scale()) {
       view.share = { scale: EXR.scale(), at: convertAt(view.share.at, EXR.scale()) };
     }
@@ -275,6 +282,13 @@
       "> share of values with " + esc(sc) + ' ≥ <input type="number" id="m-share-at" step="any" style="width:5.5em" ' +
       'placeholder="threshold" value="' + (view.share ? esc(view.share.at) : "") + '">' + (sc === "IE" ? " %" : "") + "</label>");
     h.push('<label><input type="checkbox" id="m-size"' + (view.size ? " checked" : "") + "> size by number of values</label>");
+    var cp = PROPS[view.color];
+    if (cp && (cp.kind === "ip" || cp.kind === "ie")) {
+      h.push('<span class="lims" title="Limits of the colour scale. A value beyond a limit gets the end colour; ' +
+        'without a limit the scale reaches to the lowest or highest value shown.">colour from ' +
+        limBox("lo", "lower limit of the colour scale") + " to " + limBox("hi", "upper limit of the colour scale") +
+        (sc === "IE" ? " %" : "") + "</span>");
+    }
     h.push('<span class="small muted" id="m-note">' + esc(colorNote()) + "</span>");
     var bar = document.getElementById("mapbar");
     bar.innerHTML = h.join("");
@@ -286,6 +300,19 @@
     });
     document.getElementById("m-color").onchange = function (e) { view.color = e.target.value; saveState(); renderBar(); redraw(); };
     document.getElementById("m-size").onchange = function (e) { view.size = e.target.checked; saveState(); redraw(); };
+    ["lo", "hi"].forEach(function (k) {
+      var on = document.getElementById("m-lim-" + k + "-on"), at = document.getElementById("m-lim-" + k);
+      if (!on) return;
+      function set() {
+        var v = at.value.trim() === "" ? NaN : Number(at.value);
+        var ip = EXR.scale() === "IE" ? EXR.ipOf(v) : v;
+        if (on.checked && (ip == null || !isFinite(ip))) { at.focus(); return; }     // on without a number: wait for one
+        view.lim[k] = { on: on.checked, ip: ip != null && isFinite(ip) ? ip : view.lim[k].ip };
+        saveState(); renderBar(); redraw();
+      }
+      on.onchange = set;
+      at.onchange = function () { if (at.value.trim() !== "") on.checked = true; set(); };
+    });
     var box = document.getElementById("m-share"), at = document.getElementById("m-share-at");
     function setShare() {
       var v = at.value.trim() === "" ? NaN : Number(at.value);
@@ -300,16 +327,27 @@
     at.onchange = function () { if (!box.checked && at.value.trim() !== "") box.checked = true; setShare(); };
   }
 
+  /* a limit of the colour scale: a checkbox and the number in the chosen scale */
+  function limBox(k, label) {
+    var l = view.lim[k], v = EXR.scale() === "IE" ? EXR.ieOf(l.ip) : l.ip;
+    return '<input type="checkbox" id="m-lim-' + k + '-on" aria-label="' + esc(label) + ' on"' + (l.on ? " checked" : "") +
+      '> <input type="number" id="m-lim-' + k + '" step="any" style="width:5.5em" aria-label="' + esc(label) +
+      '" value="' + esc(Math.round(v * 1000) / 1000) + '"' + (l.on ? "" : ' class="off"') + ">";
+  }
+
   function colorNote() {
     var p = PROPS[view.color];
     if (!p) return "";
-    if (p.kind === "ip") {
-      return "Colour range fixed at IP −1 to 2: accelerators (IP below 0) red to orange, inhibitors from dark " +
-        "blue (IP 0, no effect) to yellow (IP 2 = 99 %); values beyond the ends get the end colour. Grey: no value.";
-    }
-    if (p.kind === "ie") {
-      return "Colour range fixed at −100 to 100 %: accelerators (IE below 0) red to orange, inhibitors from dark " +
-        "blue (0 %) to yellow (100 %); values beyond the ends get the end colour. Grey: no value.";
+    if (p.kind === "ip" || p.kind === "ie") {
+      var r = effRange(p), ie = p.kind === "ie";
+      var end = function (ip) {          // IE with two decimals here: 99.99 % must not read as 100 %
+        return (ie ? fmt(Math.round(EXR.ieOf(ip) * 100) / 100) + " %" : "IP " + EXR.fmtEff(ip, "IP")).replace("-", "−");
+      };
+      return (ie ? "Logarithmic colour scale (that of IP) from " : "Colour scale from ") + end(r.cmin) + " to " + end(r.cmax) +
+        ": inhibitors from dark violet (no effect) over blue and green to yellow, accelerators from dark violet into red. " +
+        (r.lo || r.hi ? "Values beyond " + (r.lo && r.hi ? "the limits" : r.lo ? "the lower limit" : "the upper limit") +
+          " get the end colour" + (r.lo && r.hi ? "" : "; the other end follows the values shown") + ". " :
+          "Both ends follow the values shown. ") + "Grey: no value.";
     }
     if (p.kind === "share") return "0–100 % of the structure's values at or above the threshold. Grey: no value.";
     if (p.kind === "count") return "Logarithmic colour scale.";
@@ -381,22 +419,72 @@
       for (var t = 0; t <= top + 1e-9; t++) { vals.push(t); txt.push(Math.pow(10, t).toLocaleString("en")); }
       return { cmin: 0, cmax: top, tickvals: vals, ticktext: txt, value: function (v) { return Math.log(Math.max(1, v)) / Math.LN10; } };
     }
-    if (prop.kind === "ip") {
-      return { cmin: -1, cmax: 2, colorscale: diverging(1 / 3), tickvals: [-1, -0.5, 0, 0.5, 1, 1.5, 2],
-        ticktext: ["−1 (−900 %)", "−0.5", "0", "0.5", "1 (90 %)", "1.5", "2 (99 %)"], value: function (v) { return v; } };
-    }
-    if (prop.kind === "ie") {
-      return { cmin: -100, cmax: 100, colorscale: diverging(0.5), tickvals: [-100, -50, 0, 50, 100],
-        ticktext: ["−100", "−50", "0", "50", "100"], value: function (v) { return v; } };
+    /* both efficiency scales are coloured on IP: equal steps of colour are equal factors of the remaining
+       corrosion rate. With IE chosen the points keep these colours (a logarithmic colour scale) and only the
+       ticks of the colour bar are in percent. */
+    if (prop.kind === "ip" || prop.kind === "ie") {
+      var r = effRange(prop), ie = prop.kind === "ie", span = r.cmax - r.cmin, vals = [], txt = [];
+      if (ie) {
+        [-99900, -9900, -900, -100, 0, 50, 90, 99, 99.9, 99.99].forEach(function (x) {
+          var t = EXR.ipOf(x);
+          if (t < r.cmin - 1e-9 || t > r.cmax + 1e-9) return;
+          if (vals.length && t - vals[vals.length - 1] < 0.055 * span) return;       // too close to the tick before
+          vals.push(t); txt.push(x.toLocaleString("en").replace("-", "−"));
+        });
+      } else {
+        var step = span <= 2 ? 0.5 : Math.max(1, Math.ceil(span / 8)), names = { "-2": " (−9,900 %)", "-1": " (−900 %)", "1": " (90 %)", "2": " (99 %)", "3": " (99.9 %)" };
+        for (var t = Math.ceil(r.cmin / step - 1e-9) * step; t <= r.cmax + 1e-9; t += step) {
+          var q = Math.round(t * 10) / 10;
+          vals.push(q); txt.push(String(q).replace("-", "−") + (names[String(q)] || ""));
+        }
+      }
+      if (vals.length < 2) {                         // a narrow range between the usual ticks: five even steps
+        vals = []; txt = [];
+        for (var k = 0; k <= 4; k++) {
+          var u = r.cmin + span * k / 4;
+          vals.push(u);
+          txt.push((ie ? fmt(+EXR.ieOf(u).toPrecision(4)) : fmt(Math.round(u * 100) / 100)).replace("-", "−"));
+        }
+      }
+      return { cmin: r.cmin, cmax: r.cmax, colorscale: diverging(-r.cmin / span), tickvals: vals, ticktext: txt,
+        value: ie ? function (v) { return EXR.ipOf(v); } : function (v) { return v; } };
     }
     return { cmin: 0, cmax: 100, ticksuffix: prop.kind === "share" ? " %" : "", value: function (v) { return v; } };
   }
 
-  /* efficiencies hold inhibitors and accelerators (all modulators): Viridis from zero up, a red-orange ramp below
-     zero, so that an accelerator never looks like "no effect" */
+  /* the colour range of an efficiency property in IP: each end is its limit (view.lim) or, with the limit switched
+     off, the lowest or highest value among the points shown */
+  function effRange(prop) {
+    var v = P ? P.columns[prop.key] : [], ie = prop.kind === "ie", lo = Infinity, hi = -Infinity;
+    if (P && (!view.lim.lo.on || !view.lim.hi.on)) {
+      positioned().forEach(function (i) {
+        if (v[i] == null) return;
+        var x = ie ? EXR.ipOf(v[i]) : v[i];
+        if (x < lo) lo = x;
+        if (x > hi) hi = x;
+      });
+    }
+    var cmin = view.lim.lo.on || !isFinite(lo) ? view.lim.lo.ip : lo;
+    var cmax = view.lim.hi.on || !isFinite(hi) ? view.lim.hi.ip : hi;
+    if (view.lim.lo.on && view.lim.hi.on && cmin > cmax) { var sw = cmin; cmin = cmax; cmax = sw; }   // typed the other way round
+    if (!(cmax - cmin > 1e-6)) {                    // one value only, or a limit beyond all values: a range of 1
+      if (view.lim.hi.on && !view.lim.lo.on) cmin = cmax - 1; else cmax = cmin + 1;
+    }
+    return { cmin: cmin, cmax: cmax, lo: view.lim.lo.on, hi: view.lim.hi.on };
+  }
+
+  /* efficiencies hold inhibitors and accelerators (all modulators): Viridis from zero up (dark violet at "no
+     effect" to yellow); below zero the same dark violet turns into red without a step, brighter the stronger the
+     acceleration, so that an accelerator never looks like "no effect". The red stops were checked against the
+     Viridis stops for red-green deficiency (no orange: it would come close to the green). zero: where IP 0 lies
+     in the colour range (0 to 1); a range without accelerators (zero <= 0) is Viridis alone, one without
+     inhibitors (zero >= 1) the red branch alone. */
   function diverging(zero) {
-    var vir = ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"];
-    var out = [[0, "#67001f"], [zero - 1e-6, "#f4a582"]];
+    var vir = ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"], red = ["#e0301e", "#c41e30", "#8f1247"];
+    var at = [0, 0.35, 0.7], out = [];
+    if (zero >= 1) return red.map(function (c, j) { return [at[j], c]; }).concat([[1, vir[0]]]);
+    if (zero > 0) red.forEach(function (c, j) { out.push([zero * at[j], c]); });
+    zero = Math.max(0, zero);
     vir.forEach(function (c, j) { out.push([zero + (1 - zero) * j / (vir.length - 1), c]); });
     return out;
   }

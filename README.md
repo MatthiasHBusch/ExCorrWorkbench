@@ -21,7 +21,8 @@ use it through MCP.
 - Map (chemical space): one point per structure (InChIKey) of the chosen rows, placed by a layout that is fixed per
   data build (UMAP of Morgan fingerprints, or PCA of 14 RDKit descriptors), so it does not move when the filters
   change. Zoom, pan, box and lasso selection, hover with the name, colour by a property (IP or IE median, max, min,
-  with accelerators in red to orange; number of values or papers; main base metal; and, only when switched on, the
+  on one colour scale in IP from IE -900 % to 99 % by default, with accelerators turning red; each of the two
+  limits can be changed or switched off, and the scale then follows the values shown; number of values or papers; main base metal; and, only when switched on, the
   share of values at or above a threshold you choose), size by the number of values,
   PNG export. A click on a point shows the structure, its summary, counts by base metal, medium and method, and its
   values with DOI and locator. The rows are chosen by the map's own small filter panel or by taking over the filters
@@ -68,10 +69,21 @@ use it through MCP.
   metrics: chemical distance to the measured compounds, distance in the conditions, the measured values of near
   compounds with their sources, the models' spreads and disagreement, the cross-validated error at that distance, and
   a domain verdict (inside / borderline / outside) with its rules. Results are saved as CSV through the dialog.
+- Input help on the page: one field *material* with a list of your own alloys, the metals of the training rows (no
+  alloy given) and their alloy strings, each with its base metal, filtered on name and metal while typing; free text
+  is an alloy as printed (base metal and composition looked up; an element symbol alone, such as Fe, is the metal
+  with nothing known about its alloy). *New alloy…* saves an alloy of your own: a name, a
+  base metal and the composition in wt% of the model's 25 elements (the base metal is the balance), optionally
+  started from what the lookup gives for an alloy name; it is stored in `materials.json` in the settings folder
+  (`/api/predict/materials`: GET, POST, DELETE) and can be picked like the others. Medium, unit and method suggest
+  the values of the training rows; a small form builds the medium (family, strength, unit). The method usually changes
+  a prediction little and can be left empty (the numbers: `tools/method_effect.py`). Under each row a "read as" line shows what the models will get
+  (base metal, composition with its basis, medium, numbers) and the messages, before predicting.
 - The models of the loaded build are prepared once in the background (training rows, reference, each model fitted on
   every row, the calibration by a 5-fold cross-validation of the compact model, about 4 minutes on the first start
   without the precomputed results) and stored in the cache folder; later starts read them in seconds. API: `/api/predict/status`, `/prepare`,
-  `/api/predict`, `/table`, `/export` (`prediction.py`, `routes_predict.py`).
+  `/api/predict`, `/table`, `/export`, `/options` (suggestion lists), `/check` (what is read from each row, no model
+  needed) (`prediction.py`, `routes_predict.py`).
 
 ## Model core (library)
 
@@ -109,7 +121,10 @@ use it through MCP.
 
 - Predictions for use (`modeling.predict`): `build_queries` turns what a user enters into query rows. It reads:
   - SMILES;
-  - metal, or an alloy as printed;
+  - material (one text: an own alloy's name, a metal, or an alloy as printed; `resolve_material`), or metal and/or
+    alloy as printed (these win over `material`);
+  - the composition in wt% as element and value pairs (`material_composition`, also `composition`; a decimal comma
+    between digits is read as a point); without one, the composition comes from the alloy string;
   - medium as printed, or family plus molarity;
   - concentration with unit (mM, M, ppm, mg/L, g/L, wt%), temperature, time, pH and method.
 
@@ -259,7 +274,7 @@ For the record, what is known to work:
 |---|---|---|---|---|---|---|---|
 | paper (`experiments/requirements.txt` of the release) | 3.11 | 2026.3.6 | 4.7.0 | 1.8.0 | 3.0.6 | 2.4.6 | 1.17.1 |
 | workbench, tested 2026-12-13 | 3.11.17 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
-| Windows installer 0.1.0.dev0, tested 2026-12-14 | 3.11.18 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
+| Windows installer 0.1.0.dev1, tested 2026-12-15 | 3.11.18 | 2026.9.3 | 4.7.0 | 1.9.1 | 3.1.2 | 2.4.6 | 1.17.1 |
 
 The development environment (Python 3.11.17 from conda-forge) runs the repository's tests. The Windows installer
 bundles Python 3.11.18 of python-build-standalone with the versions of `installer/requirements.lock`; the repository's

@@ -34,7 +34,7 @@ What this version does:
 |---|---|
 | data view | all rows (the column DF marks the default filter), filters (compound name or SMILES, DOI, year, IP or IE, source block, base metal, alloy family, medium, method), every column of a row with its source |
 | agent link | Claude Desktop reads the data, searches structures, compares compounds inside papers and reads these pages (page `agent`) |
-| chemical space map | one point per structure, coloured by IP or IE (accelerators red to orange), zoom, select, click for its values and sources |
+| chemical space map | one point per structure, coloured by IP or IE (accelerators turn red; colour limits -900 % and 99 % by default, each can be changed or switched off), zoom, select, click for its values and sources |
 | predictions | page Predict: compounds and conditions in, a prediction with its 90 % interval and the uncertainty metrics out (distance to the measured compounds and conditions, near compounds with their values, model spread, the cross-validated error at that distance, a domain verdict); in the web app, not as an agent tool |
 | model comparison | cross-validation of models on a selection, from the command line (see the README) |
 

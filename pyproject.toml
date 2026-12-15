@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "excorr-workbench"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Local workbench for ExCorr 2.0, the database of corrosion modulators: explore the evidence, map the chemical space, compare models, predict with uncertainty."
 readme = "README.md"
 license = "MIT"

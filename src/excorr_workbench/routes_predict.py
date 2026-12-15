@@ -5,7 +5,7 @@ import threading
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import files, prediction
+from . import files, materials, prediction
 from .data import Dataset
 from .deps import dataset
 
@@ -20,6 +20,17 @@ class Prepare(BaseModel):
 class Query(BaseModel):
     items: list[dict] = Field(default_factory=list)
     models: list[str] = Field(default_factory=lambda: list(prediction.DEFAULT_MODELS))
+
+
+class Check(BaseModel):
+    items: list[dict] = Field(default_factory=list)
+
+
+class Material(BaseModel):
+    name: str
+    metal: str
+    composition: dict = Field(default_factory=dict)
+    replaces: str | None = None          # the name of an own alloy this one renames
 
 
 class TablePath(BaseModel):
@@ -57,6 +68,53 @@ def status(svc: prediction.Service = Depends(service)):
 @router.post("/prepare")
 def prepare(q: Prepare, svc: prediction.Service = Depends(service)):
     return svc.prepare(_models(q.models))
+
+
+@router.get("/options")
+def options(svc: prediction.Service = Depends(service)):
+    """Suggestion lists for the page's inputs; {"ready": false, ...} with the parts that need no data until the
+    training rows are loaded (the page asks again when the step "rows" is done). Never waits for the rows."""
+    return svc.options()
+
+
+@router.post("/check")
+def check(q: Check, svc: prediction.Service = Depends(service)):
+    """What the server reads from each item, without any model (works before the models are ready)."""
+    try:
+        return svc.check(q.items)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+
+
+@router.get("/materials")
+def list_materials():
+    """The user's own alloys (materials.json in the settings folder)."""
+    ms = materials.load()
+    return {"materials": [{**m, "text": materials.composition_text(m["composition"], m["metal"])} for m in ms],
+            "max": materials.MAX_MATERIALS}
+
+
+@router.post("/materials")
+def save_material(q: Material, svc: prediction.Service = Depends(service)):
+    """Create or replace one own alloy (same name, case ignored). Changes state: the app's guard asks for the header
+    X-ExCorr on every request that is not GET, HEAD or OPTIONS."""
+    try:
+        m = materials.save(q.model_dump(exclude={"replaces"}), svc.known_metals(), replaces=q.replaces)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except OSError as e:
+        raise HTTPException(500, f"The alloys cannot be saved: {e}") from None
+    return {"saved": m, **list_materials()}
+
+
+@router.delete("/materials/{name:path}")
+def delete_material(name: str):
+    try:
+        if not materials.delete(name):
+            raise HTTPException(404, f"No own alloy {name!r}.")
+    except OSError as e:
+        raise HTTPException(500, f"The alloys cannot be saved: {e}") from None
+    return list_materials()
 
 
 @router.post("")
