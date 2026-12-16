@@ -1029,6 +1029,11 @@
     var h = ['<h2>Results <span class="small muted">(IP, with IE in brackets; models: ' +
       esc(result.models.join(", ")) + "; data build " + esc(result.build) +
       (result.training ? "; trained on " + esc(result.training.label) : "") + ")</span></h2>"];
+    if (result.not_available && result.not_available.length) {     // asked for, but not in the ready training set
+      h.push('<p class="warn">Not in these results: ' + result.not_available.map(function (x) {
+        return esc(x.label || x.model) + " (" + esc(x.reason) + ")";
+      }).join("; ") + '. Use "Prepare them" in the box Models to try again.</p>');
+    }
     var calModel = (recs.map(function (r) { return metricOf(r, "calibration", "expected_abs_error"); })
       .filter(Boolean)[0] || {}).meaning || "";
     calModel = (/cross-validation by paper group of (\w+)/.exec(calModel) || [])[1] || "compact";

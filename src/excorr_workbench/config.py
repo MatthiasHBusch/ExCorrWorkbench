@@ -14,6 +14,8 @@ import json
 import os
 import pathlib
 import sys
+import threading
+import time
 
 APP = "ExCorrWorkbench"
 
@@ -28,20 +30,78 @@ def config_dir() -> pathlib.Path:
     return pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / APP
 
 
-def load() -> dict:
+# config.json is read while it may be replaced (os.replace by another thread or process): on Windows such a read, or
+# the replace itself, fails for a moment with PermissionError. Reads and replaces are tried again TRIES times with
+# short waits, and LOCK keeps the load-modify-save of this process from interleaving (update()).
+LOCK = threading.RLock()
+TRIES, WAIT = 12, 0.01             # waits 0.01, 0.02, ... 0.12 s: about 0.8 s in all
+
+
+class ConfigUnavailable(OSError):
+    """config.json exists but could not be read (or written) even after the retries: held by another program."""
+
+
+def _retry(fn, what: str):
+    for k in range(TRIES):
+        try:
+            return fn()
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            if k == TRIES - 1:
+                raise ConfigUnavailable(f"The settings file config.json cannot be {what} at the moment "
+                                        f"({type(e).__name__}: {e}); try again in a moment.") from None
+            time.sleep(WAIT * (k + 1))
+
+
+def load(strict: bool = False) -> dict:
+    """The settings as stored: {} for a missing file or one that is not valid JSON. A file that exists but cannot be
+    read is tried again for about a second; then {} (strict=False, as always for the callers that only look up a
+    value) or ConfigUnavailable (strict=True: for a read that is written back, or whose failure must not count as
+    "no settings")."""
     f = config_dir() / "config.json"
+    with LOCK:                     # never while this process replaces the file
+        try:
+            text = _retry(lambda: f.read_text(encoding="utf-8"), "read")
+        except FileNotFoundError:
+            return {}
+        except ConfigUnavailable:
+            if strict:
+                raise
+            return {}
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return json.loads(text)
+    except ValueError:
         return {}
 
 
 def save(cfg: dict) -> None:
+    """Write the settings: to a file of their own, then renamed over config.json (tried again while another reader
+    holds it; ConfigUnavailable when it never frees)."""
     d = config_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    tmp = d / "config.json.tmp"
-    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, d / "config.json")
+    with LOCK:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"config.json.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            _retry(lambda: os.replace(tmp, d / "config.json"), "written")
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def update(fn) -> dict:
+    """Load (strictly), change and save config.json as one step of this process: fn(cfg) changes the dict in place
+    (a file that is not a JSON object starts as {}). Returns the saved dict; ConfigUnavailable if it cannot be read
+    or written now (then nothing is written)."""
+    with LOCK:
+        cfg = load(strict=True)
+        cfg = cfg if isinstance(cfg, dict) else {}
+        fn(cfg)
+        save(cfg)
+        return cfg
 
 
 def clean_path(text: str) -> pathlib.Path:

@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import files, materials, prediction, training
+from . import config, files, materials, prediction, training
 from .data import Dataset
 from .deps import dataset
 
@@ -84,15 +84,18 @@ def set_training(q: Training, svc: prediction.Service = Depends(service)):
     the ready models answer until the new ones are ready. With no change (an empty body) it retries a refit that
     failed. Returns the status (its `training` part). Types are strict: "off", 1 or "3" are refused (422)."""
     if q.use_own is not None and not isinstance(q.use_own, bool):
-        raise HTTPException(422, f"use_own must be true or false, not {q.use_own!r}.")
+        raise HTTPException(422, f"use_own must be true or false, not {training._shown(q.use_own)}.")
     if q.own_factor is not None and (isinstance(q.own_factor, bool) or not isinstance(q.own_factor, (int, float))):
-        raise HTTPException(422, f"The weight of your samples must be a number, not {q.own_factor!r}.")
+        raise HTTPException(422, f"The weight of your samples must be a number, not "
+                                 f"{training._shown(q.own_factor)}.")
     if svc.spec is not None:
         raise HTTPException(409, "This service uses a fixed training set.")
     try:
         training.save_settings(use_own=q.use_own, own_factor=q.own_factor)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
+    except config.ConfigUnavailable as e:            # held by another program: nothing was written
+        raise HTTPException(503, str(e)) from None
     except OSError as e:
         raise HTTPException(500, f"The settings cannot be saved: {e}") from None
     svc.training_changed()                           # refits what was prepared before, in the background
@@ -150,8 +153,15 @@ def delete_material(name: str):
 def predict(q: Query, svc: prediction.Service = Depends(service)):
     names = _models(q.models)
     if not svc.ready(names):
-        svc.prepare(names)
-        raise HTTPException(409, "The models are being prepared; the page shows the progress.")
+        # a model that failed for the ready set (and is not being prepared again) does not hold the others back: the
+        # answer lists it in not_available; one still to be prepared (or no reference yet) means: wait
+        miss = svc.unavailable(names)
+        if not svc.ready([n for n in names if n not in miss]) or any(r is None for r in miss.values()):
+            svc.prepare(names)
+            raise HTTPException(409, "The models are being prepared; the page shows the progress.")
+        if len(miss) == len(names):
+            raise HTTPException(400, "None of the chosen models is available: " + "; ".join(
+                f"{prediction.LABELS[n]}: {r}" for n, r in miss.items()) + ". Prepare them again to retry.")
     try:
         return svc.predict(q.items, names)
     except ValueError as e:

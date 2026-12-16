@@ -22,6 +22,7 @@ import math
 import pathlib
 import threading
 import time
+import types
 
 import numpy as np
 import pandas as pd
@@ -41,6 +42,8 @@ LABELS = {
 NOT_STORED = {"rf"}            # 139 MB on disk: fitted at every start instead (about 25 s)
 CALIBRATION_MODEL = "compact"
 MAX_QUERIES = 500
+UNREADABLE = "unreadable"      # the store signature after the store could not be read (Service._check)
+STORE_RETRY_S = 2              # a store still unreadable is tried again at most this often (seconds)
 # columns a table may have (case and blanks ignored) -> the field of predict.build_queries
 TABLE_FIELDS = {
     "smiles": "smiles", "isomeric_smiles": "smiles", "structure": "smiles",
@@ -134,7 +137,11 @@ class Service:
     #   (iv)  one preparing thread: _start makes a new token and sets _owner to it; only the thread holding that token
     #         clears it (_finish, _run); a thread whose token is no longer _owner (close()) stops at its next step
     #   (v)   pending is set only while a thread owns the preparation (cleared when it ends); preparing_id is
-    #         pending's id; stale (the ready set is not the newest spec's) without preparing means _failed is set
+    #         pending's id; stale (the ready set is not the newest spec's) without preparing means _failed is set;
+    #         no ready set (predict refuses) without preparing means the status carries an error. The first set is
+    #         prepared in place; if it is an own set and its reference or a wanted model fails, ExCorr 2.0 alone is
+    #         prepared in its place (_failed with "fallback"), so predictions work. Every change of active, pending,
+    #         _target, _failed, _gen and _owner happens under the lock, and status() reads them in one snapshot.
 
     def __init__(self, ds: Dataset, cache=None, spec=None):
         self.ds, self.build = ds, ds.sha256[:12]
@@ -157,6 +164,8 @@ class Service:
         self._target = None            # training set of the newest spec seen by the thread
         self._target_gen = -1
         self._building = None          # the set the steps of the thread fill
+        self._first = True             # active is the first set, prepared in place, not yet complete (v)
+        self._unreadable_at = None     # when the store was last found unreadable (its signature is then UNREADABLE)
         self._sig = self._signature()
         self._store_count = (None, 0)  # (signature, samples in the store)
 
@@ -191,9 +200,13 @@ class Service:
 
     def _check(self):
         """A change of the settings or of the store file since the last look starts a refit (if anything was
-        prepared before)."""
+        prepared before). A store found unreadable has the signature UNREADABLE: once readable again (or at least
+        every STORE_RETRY_S seconds while it is not) the next look starts the refit by itself."""
         sig = self._signature()
         if sig != self._sig:
+            if self._sig[1] == UNREADABLE and sig[0] == self._sig[0] and self._unreadable_at is not None and \
+                    time.monotonic() - self._unreadable_at < STORE_RETRY_S:
+                return
             self._sig = sig
             self.training_changed()
 
@@ -212,9 +225,8 @@ class Service:
         if self._failed is not None and self._failed["set"] is None:
             self._target_gen = -1       # the store could not be read: read it again
         self._failed = None             # a new start retries a refit that failed (iii)
-        for k in [k for k, s in self.steps.items() if s["state"] == "failed" and
-                  (k in ("training", "preparation", "reference") or k.startswith("model:"))]:
-            del self.steps[k]
+        for k in [k for k, s in self.steps.items() if s["state"] == "failed"]:
+            del self.steps[k]           # every failed step is tried again (the calibration too)
         self._thread = threading.Thread(target=self._run, args=(tok,), name="excorr-prediction", daemon=True)
         self._thread.start()
 
@@ -232,18 +244,31 @@ class Service:
             self._store_count = (sig, n)
         return self._store_count[1]
 
-    def _stale(self) -> bool:
-        act, tgt = self.active, self._target
-        return act is not None and (self._target_gen != self._gen or self._failed is not None or
+    def _snapshot(self):
+        """The state of the preparation read in one go under the lock (status() never mixes two moments: (v))."""
+        with self._lock:
+            act = self.active
+            return types.SimpleNamespace(
+                active=act, pending=self.pending, target=self._target, target_gen=self._target_gen, gen=self._gen,
+                failed=dict(self._failed) if self._failed is not None else None,
+                preparing=bool(self._owner is not None or (self._thread is not None and self._thread.is_alive())),
+                steps=[(k, dict(v)) for k, v in self.steps.items()],
+                models=sorted(act.models) if act is not None and act.ref is not None else [],
+                calibrated=self.cal is not None, wanted=list(self._wanted))
+
+    def _stale(self, sn=None) -> bool:
+        sn = sn or self._snapshot()
+        act, tgt = sn.active, sn.target
+        return act is not None and (sn.target_gen != sn.gen or sn.failed is not None or
                                     (tgt is not None and tgt.id != act.id))
 
-    def _refit_seconds(self) -> int:
+    def _refit_seconds(self, sn) -> int:
         """Expected seconds of the refit on a fast PC: the models that will be fitted (not those read from the cache
         or already done for the set being prepared) plus the reference."""
         from .modeling import predict
-        act = self.active
-        ts = (self.pending or self._target) if self._target_gen == self._gen else None   # else: not known yet
-        names = list(dict.fromkeys(list(act.models if act is not None else []) + (self._wanted or DEFAULT_MODELS)))
+        act = sn.active
+        ts = (sn.pending or sn.target) if sn.target_gen == sn.gen else None   # else: not known yet
+        names = list(dict.fromkeys(list(act.models if act is not None else []) + (sn.wanted or DEFAULT_MODELS)))
         est = 10
         for n in names:
             if ts is not None and n in ts.models:
@@ -251,22 +276,29 @@ class Service:
             est += 1 if ts is not None and self._model_cached(n, ts) else predict.FIT_SECONDS.get(n, 60)
         return est
 
-    def _error_text(self):
-        f, act = self._failed, self.active
+    def _error_text(self, sn):
+        f, act = sn.failed, sn.active
+        answering = act is not None and act.ref is not None
         if f is None:
-            return None
-        ready = f"the models trained on {act.describe()} keep answering" if act is not None and act.ref is not None \
-            else "no models are ready"
+            if sn.preparing or answering or not sn.wanted:
+                return None
+            bad = [f"{s['label']}: {s['error']}" for _, s in sn.steps if s["state"] == "failed"]   # (v)
+            return "No models are ready" + (" (" + "; ".join(bad) + ")" if bad else "") + "; ask again to retry."
+        ready = f"the models trained on {act.describe()} keep answering" if answering else "no models are ready"
+        if f.get("fallback"):
+            return (f"The fit with your samples ({f['label']}) failed at the step \"{f['step']}\": {f['error']}; the "
+                    f"models answer with ExCorr 2.0 only" + ("" if answering else " once they are ready") + ".")
         if f["set"] is None:
             return f"{f['error']}; {ready}."
         return f"The refit on {f['label']} failed at the step \"{f['step']}\": {f['error']}; {ready}."
 
-    def training_status(self) -> dict:
+    def training_status(self, sn=None) -> dict:
         """The training sets: the settings, the ready set, the one being prepared, whether the ready one is stale
         (a newer spec or store is not ready yet) and why a refit failed (error; asking again retries)."""
+        sn = sn or self._snapshot()
         sp = self.current_spec()
-        act, pen = self.active, self.pending
-        tgt = self._target if self._target is not None else act
+        act, pen = sn.active, sn.pending
+        tgt = sn.target if sn.target is not None else act
         return {"use_own": bool(sp["use_own"]), "own_factor": float(sp["own_factor"]),
                 "factor_range": [training.FACTOR_MIN, training.FACTOR_MAX], "fixed": self.spec is not None,
                 "own_in_store": self._own_in_store(),
@@ -275,30 +307,47 @@ class Service:
                 "ready_id": act.id if act is not None else None, "ready": act.info() if act is not None else None,
                 "preparing_id": pen.id if pen is not None else None,
                 "preparing": pen.info() if pen is not None else None,
-                "stale": self._stale(), "refit_seconds": self._refit_seconds(),
-                "error": self._error_text(), "failed_id": (self._failed or {}).get("set"),
+                "stale": self._stale(sn), "refit_seconds": self._refit_seconds(sn),
+                "error": self._error_text(sn), "failed_id": (sn.failed or {}).get("set"),
                 "calibration": "ExCorr 2.0 only: the expected error comes from a cross-validation on ExCorr 2.0 "
                                "alone and is not recomputed with your samples"}
 
     # ------------------------------------------------------------------ state
     def status(self) -> dict:
+        """The state for the page, from one snapshot (_snapshot): ready_models are those of a set that answers."""
         from .modeling import predict
         self._check()
+        sn = self._snapshot()
         now = time.monotonic()
         steps = []
         rank = {"rows": 0, "training": 1, "reference": 2, "calibration": 4, "preparation": 5}
-        for key, s in sorted(list(self.steps.items()), key=lambda kv: rank.get(kv[0], 3)):    # stable: models in order
-            st = dict(s)
+        for key, st in sorted(sn.steps, key=lambda kv: rank.get(kv[0], 3)):    # stable: models in order
             if st["state"] == "running" and st.get("started"):
                 st["seconds"] = round(now - st["started"], 1)
             st.pop("started", None)
             steps.append({"step": key, **st})
-        return {"build": self.build, "ready_models": sorted(self.models), "calibrated": self.cal is not None,
-                "preparing": bool(self._running or (self._thread and self._thread.is_alive())), "steps": steps,
+        return {"build": self.build, "ready_models": sn.models, "calibrated": sn.calibrated,
+                "preparing": sn.preparing, "steps": steps,
                 "models": [{"name": m, "label": LABELS[m], "fit_seconds": predict.FIT_SECONDS.get(m),
-                            "stored": m not in NOT_STORED, "ready": m in self.models,
-                            "cached": self._model_cached(m)} for m in MODELS],
-                "default_models": DEFAULT_MODELS, "training": self.training_status()}
+                            "stored": m not in NOT_STORED, "ready": m in sn.models,
+                            "cached": self._model_cached(m, sn.pending or sn.active)} for m in MODELS],
+                "default_models": DEFAULT_MODELS, "training": self.training_status(sn)}
+
+    def unavailable(self, names) -> dict:
+        """Asked-for models the ready set does not have: name -> why (the error of the step that failed for the
+        ready set or for the refit that failed), or None while it is still to be prepared."""
+        with self._lock:
+            act = self.active
+            have = act.models if act is not None and act.ref is not None else {}
+            sets = {act.id if act is not None else None, (self._failed or {}).get("set")}
+            out = {}
+            for n in names:
+                if n in have:
+                    continue
+                rec = self.steps.get(f"model:{n}")
+                failed = rec is not None and rec["state"] == "failed" and rec.get("set") in sets
+                out[n] = f"its fit failed ({rec['error']})" if failed else None
+            return out
 
     def ready(self, names) -> bool:
         return self.ref is not None and all(n in self.models for n in names)
@@ -328,7 +377,9 @@ class Service:
             if self._owner is None and not self._closed:
                 for k in [k for k, s in self.steps.items() if s["state"] == "failed"]:
                     del self.steps[k]                           # asking again retries what failed
-                if self._stale() or not (self.ready(self._wanted) and self.cal is not None):
+                now = types.SimpleNamespace(active=self.active, target=self._target, target_gen=self._target_gen,
+                                            gen=self._gen, failed=self._failed)
+                if self._stale(now) or not (self.ready(self._wanted) and self.cal is not None):
                     self._start()
         return self.status()
 
@@ -369,9 +420,10 @@ class Service:
             self._loop(tok)
         except Exception as e:                               # noqa: BLE001 - the guard of (ii), or a bug
             err = f"{type(e).__name__}: {e}"
-            self.steps["preparation"] = {"state": "failed", "label": "preparation of the models", "expected_s": 1,
-                                         "started": None, "seconds": None, "error": err, "set": None}
             with self._lock:
+                self.steps["preparation"] = {"state": "failed", "label": "preparation of the models",
+                                             "expected_s": 1, "started": None, "seconds": None, "error": err,
+                                             "set": None}
                 if self._owner == tok:
                     pen = self.pending
                     self._failed = {"set": pen.id if pen is not None else None, "gen": self._gen,
@@ -410,15 +462,23 @@ class Service:
                 text = "Your samples cannot be read at the moment (file open in another program?)"
             else:
                 text = f"The training set with your samples cannot be built ({type(e).__name__}: {e})"
-            self.steps["training"] = {"state": "failed", "label": "training set with your samples", "expected_s": 1,
-                                      "started": None, "seconds": None, "error": text, "set": None}
-            self._failed = {"set": None, "gen": gen, "label": "", "step": "training set", "error": text}
             tgt = self.active if self.active is not None else training.build(self.d, training.RELEASE)
-        else:
-            for p in prev:                                   # what was done for the same set is kept
-                if p is not tgt and p.id == tgt.id and p is not self.active:
-                    tgt.models.update(p.models)
-        self._target, self._target_gen = tgt, gen
+            with self._lock:
+                self.steps["training"] = {"state": "failed", "label": "training set with your samples",
+                                          "expected_s": 1, "started": None, "seconds": None, "error": text,
+                                          "set": None}
+                self._failed = {"set": None, "gen": gen, "label": "", "step": "training set", "error": text}
+                self._target, self._target_gen = tgt, gen
+                if isinstance(e, own.StoreUnavailable):      # seen again by _check once the store reads
+                    self._sig = (self._sig[0], UNREADABLE)
+                    self._unreadable_at = time.monotonic()
+            self._work += 1
+            return
+        for p in prev:                                       # what was done for the same set is kept
+            if p is not tgt and p.id == tgt.id and p is not self.active:
+                tgt.models.update(p.models)
+        with self._lock:
+            self._target, self._target_gen = tgt, gen
         self._work += 1
 
     def _loop(self, tok):
@@ -437,7 +497,8 @@ class Service:
                 self._new_target(gen)
             tgt = self._target
             if self.active is None:                          # the first set: prepared in place, as always
-                self.active = tgt
+                with self._lock:
+                    self.active = tgt
                 self._work += 1
             if tgt.id != self.active.id:
                 f = self._failed
@@ -446,16 +507,20 @@ class Service:
                         continue                             # a newer change, or swapped: look again
             else:
                 if self.pending is not None:                 # back to the ready set's spec
-                    self.pending = None
+                    with self._lock:
+                        self.pending = None
                     self._work += 1
                 if tgt is not self.active:                   # same id (e.g. a store change that does not count)
                     tgt.ref, tgt.models = self.active.ref, self.active.models
-                    self.active = tgt
+                    with self._lock:
+                        self.active = tgt
                     self._work += 1
             # the ready set: models asked for later (also during the calibration), then the calibration
             self._own_steps(self.active)
             if self._prepare_set(self.active, gen, tok, strict=False) == "changed":
                 continue
+            if self._first and self._fall_back(gen):
+                continue                                     # the first own set failed: ExCorr 2.0 alone next
             if self.cal is None and self.steps.get("calibration", {}).get("state") != "failed":
                 self._step("calibration", "expected error by distance (5-fold cross-validation by paper, once per "
                            "build)", 200 if not self._calibration_file().exists() else 1, self._calibrate)
@@ -463,10 +528,30 @@ class Service:
             if self._finish(tok):
                 return
 
+    def _fall_back(self, gen) -> bool:
+        """The first set, prepared in place, is complete (False; it answers) or is an own set whose reference or
+        a wanted model failed: then ExCorr 2.0 alone becomes the set prepared in place, and _failed says why (True)."""
+        act = self.active
+        bad = "reference" if act.ref is None else next(
+            (f"model:{n}" for n in self._wanted if n not in act.models and self._failed_here(f"model:{n}", act)), None)
+        if bad is None or act.weights is None:
+            if act.ref is not None:
+                self._first = False                          # a release set keeps its failed steps, as always
+            return False
+        rec = self.steps.get(bad) or {}
+        release = training.build(self.d, training.RELEASE)
+        with self._lock:
+            self._failed = {"set": act.id, "gen": gen, "label": act.describe(), "step": rec.get("label", bad),
+                            "error": rec.get("error") or "not done", "fallback": True}
+            self.active = release
+        self._work += 1
+        return True
+
     def _refit(self, tgt, gen, tok) -> str:
         """Prepare tgt to replace the ready set: "changed" (a newer change came in), "swapped" or "failed" (iii)."""
         if self.pending is not tgt:
-            self.pending = tgt
+            with self._lock:
+                self.pending = tgt
             self._work += 1
         self._own_steps(tgt)
         if self._prepare_set(tgt, gen, tok, strict=True) == "changed":
@@ -599,13 +684,16 @@ class Service:
 
     # ------------------------------------------------------------------ predicting
     def predict(self, items, names) -> dict:
-        """Records of uncertainty.assess for the items (dicts of predict.build_queries' fields)."""
+        """Records of uncertainty.assess for the items (dicts of predict.build_queries' fields). A model asked for
+        that the ready set does not have is never dropped silently: not_available [{model, label, reason}]."""
         from . import materials
         from .modeling import predict, uncertainty
         self._check()
         act = self.active                          # the ready training set; a refit swaps it, never half
         if act is None or act.ref is None:
             raise ValueError("The models are being prepared; the page shows the progress.")
+        missing = [n for n in names if n not in act.models]
+        why = self.unavailable(missing) if missing else {}
         names = [n for n in names if n in act.models]
         if not items:
             raise ValueError("No compound given.")
@@ -626,8 +714,12 @@ class Service:
                 own = q.attrs["material_kind"][k] == "own" and basis == "printed"
                 r["query"].update(material_composition=row["material_composition"] or None,
                                   composition_basis="own alloy" if own else basis)
-        return clean({"build": self.build, "models": names, "calibrated": self.cal is not None,
-                      "domain_rules": uncertainty.DOMAIN_RULES, "records": recs, "training": act.info()})
+        out = {"build": self.build, "models": names, "calibrated": self.cal is not None,
+               "domain_rules": uncertainty.DOMAIN_RULES, "records": recs, "training": act.info()}
+        if missing:                                # only then: the answer without it is as before
+            out["not_available"] = [{"model": n, "label": LABELS.get(n, n),
+                                     "reason": why.get(n) or "not prepared for this training set"} for n in missing]
+        return clean(out)
 
 
 # ---------------------------------------------------------------------------------------------- tables

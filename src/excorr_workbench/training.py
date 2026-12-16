@@ -51,14 +51,23 @@ INPUTS = ["isomeric_SMILES", "flat_SMILES", "active_metal", "log_conc_mM", "Temp
 
 
 # ---------------------------------------------------------------------------------------------- the spec
+def _shown(value, n: int = 30) -> str:
+    """A value as echoed in a message: its repr, cut to n characters."""
+    r = repr(value)
+    return r if len(r) <= n else r[:n] + "…"
+
+
 def check_factor(value) -> float:
     """own_factor as a float between FACTOR_MIN and FACTOR_MAX; ValueError with the reason in words."""
     if isinstance(value, bool):
-        raise ValueError(f"The weight of your samples must be a number, not {value!r}.")
+        raise ValueError(f"The weight of your samples must be a number, not {_shown(value)}.")
     try:
         f = float(value)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError(f"The weight of your samples must be a number, not {value!r}.") from None
+    except OverflowError:
+        raise ValueError(f"The weight of your samples must lie between {FACTOR_MIN:g} and {FACTOR_MAX:g}; "
+                         f"{_shown(value)} was given.") from None
+    except (TypeError, ValueError):
+        raise ValueError(f"The weight of your samples must be a number, not {_shown(value)}.") from None
     if not math.isfinite(f):
         raise ValueError("The weight of your samples must be a finite number.")
     if f <= 0:
@@ -80,13 +89,10 @@ def spec(obj=None, **over) -> dict:
     return out
 
 
-def settings() -> dict:
-    """The user's training-set settings from config.json (key "training"); a missing or unusable value (also a
-    config.json that is damaged or not a JSON object) gives the default. Never raises."""
-    try:
-        cfg = config.load()
-    except Exception:                                  # noqa: BLE001 - settings must always be readable
-        cfg = {}
+_LAST: dict = {}                # config folder -> the settings last read from it in this process
+
+
+def _from(cfg) -> dict:
     raw = cfg.get(CONFIG_KEY) if isinstance(cfg, dict) else None
     raw = raw if isinstance(raw, dict) else {}
     out = dict(DEFAULTS)
@@ -99,21 +105,40 @@ def settings() -> dict:
     return out
 
 
+def settings() -> dict:
+    """The user's training-set settings from config.json (key "training"). The defaults only when the file is
+    missing, damaged or holds no usable value; a file that cannot be read at the moment (being replaced, held by
+    another program) gives the settings last read in this process instead (the defaults if none was). Never
+    raises."""
+    key = str(config.config_dir())
+    try:
+        out = _from(config.load(strict=True))
+    except Exception:                                  # noqa: BLE001 - config.ConfigUnavailable, or anything else
+        return dict(_LAST.get(key, DEFAULTS))
+    _LAST[key] = dict(out)
+    return out
+
+
 def save_settings(use_own=None, own_factor=None) -> dict:
-    """Change the settings (None: keep); the other keys of config.json stay as they are (a config.json that is not a
-    JSON object holds no settings of the workbench and is replaced). Returns the new settings."""
-    cur = settings()
-    if use_own is not None:
-        if not isinstance(use_own, bool):
-            raise ValueError("use_own must be true or false.")
-        cur["use_own"] = use_own
-    if own_factor is not None:
-        cur["own_factor"] = check_factor(own_factor)
-    cfg = config.load()
-    cfg = cfg if isinstance(cfg, dict) else {}
-    cfg[CONFIG_KEY] = {"use_own": cur["use_own"], "own_factor": cur["own_factor"]}
-    config.save(cfg)
-    return cur
+    """Change the settings (None: keep) as one load-modify-save step (config.update); the other keys of config.json
+    stay as they are (a config.json that is not a JSON object holds no settings of the workbench and is replaced).
+    Nothing is written when the file cannot be read now: config.ConfigUnavailable. Returns the new settings."""
+    if use_own is not None and not isinstance(use_own, bool):
+        raise ValueError("use_own must be true or false.")
+    factor = check_factor(own_factor) if own_factor is not None else None
+    res = {}
+
+    def change(cfg):
+        cur = _from(cfg)
+        if use_own is not None:
+            cur["use_own"] = use_own
+        if factor is not None:
+            cur["own_factor"] = factor
+        cfg[CONFIG_KEY] = {"use_own": cur["use_own"], "own_factor": cur["own_factor"]}
+        res.update(cur)
+    config.update(change)
+    _LAST[str(config.config_dir())] = dict(res)
+    return res
 
 
 # ---------------------------------------------------------------------------------------------- own rows

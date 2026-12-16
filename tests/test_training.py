@@ -684,3 +684,199 @@ def test_an_own_alloy_without_a_base_metal_gives_no_base_metal(d):
     q, msgs = predict.build_queries([{"smiles": NEW, "alloy": "Sonderwerkstoff 7", "medium": "3.5 % NaCl"}], ts.frame)
     assert not any("(none) taken from the alloy" in m for m in msgs[0])
     assert "sonderwerkstoff 7" not in predict.vocabulary(ts.frame)["alloys"]
+
+
+# =============================================================================================== (9) second review
+def test_config_reads_and_saves_under_concurrent_writes():
+    """Tight readers against repeated saves for about 2 s: no read falls back to the defaults, no save fails, and
+    the other keys of config.json stay (on Windows a read during os.replace fails for a moment: retried)."""
+    config.save({"data": "C:/x.parquet", "training": {"use_own": False, "own_factor": 7.0}})
+    bad, errors, stop = [], [], threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            st = training.settings()
+            if st["use_own"] is not False or st["own_factor"] not in (7.0, 8.0):
+                bad.append(st)
+
+    def saver(k):
+        n = 0
+        while not stop.is_set():
+            try:
+                training.save_settings(own_factor=7.0 + (n + k) % 2)
+            except Exception as e:                         # noqa: BLE001
+                errors.append(repr(e))
+            n += 1
+
+    threads = [threading.Thread(target=reader) for _ in range(3)] + [threading.Thread(target=saver, args=(k,))
+                                                                     for k in range(2)]
+    for t in threads:
+        t.start()
+    time.sleep(2.0)                                        # the length of the run, not a synchronisation
+    stop.set()
+    for t in threads:
+        t.join(30)
+    assert not bad and not errors
+    cfg = config.load()
+    assert cfg["data"] == "C:/x.parquet" and cfg["training"]["use_own"] is False
+
+
+def test_a_config_file_that_cannot_be_read_is_never_written(ds, monkeypatch):
+    config.save({"data": "C:/x.parquet", "training": {"use_own": True, "own_factor": 5.0}})
+    assert training.settings()["own_factor"] == 5.0
+    real = config.load
+
+    def held(strict=False):
+        if strict:
+            raise config.ConfigUnavailable("held by another program")
+        return {}
+    monkeypatch.setattr(config, "load", held)
+    assert training.settings() == {"use_own": True, "own_factor": 5.0}          # the last read, not the defaults
+    with pytest.raises(config.ConfigUnavailable):
+        training.save_settings(own_factor=9)
+    s = ready_service(ds, monkeypatch)
+    app = create_app(None, "no data")
+    app.dependency_overrides[routes_predict.service] = lambda: s
+    r = TestClient(app, base_url="http://127.0.0.1").post("/api/predict/training", json={"own_factor": 9}, headers=H)
+    assert r.status_code == 503 and "held by another program" in r.json()["detail"]
+    monkeypatch.setattr(config, "load", real)
+    assert config.load() == {"data": "C:/x.parquet", "training": {"use_own": True, "own_factor": 5.0}}
+    assert len(str(pytest.raises(ValueError, training.check_factor, 10 ** 400).value)) < 200
+
+
+def test_a_failed_first_own_set_falls_back_to_excorr_alone(ds, monkeypatch):
+    """First start with own samples whose reference fails (or a wanted model): ExCorr 2.0 alone is prepared, the
+    predictions work, and the status says why; a retry after the cause is gone gives the own set."""
+    monkeypatch.setattr(prediction.Service, "_calibrate", fake_calibration)
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    real = uncertainty.Reference
+
+    def bad(frame):
+        if training.MARK in frame.columns:
+            raise MemoryError("no memory")
+        return real(frame)
+    monkeypatch.setattr(uncertainty, "Reference", bad)
+    s = prediction.Service(ds, cache=config.cache_dir())
+    s.prepare(["knn"])
+    st = wait(s, timeout=60)
+    t = st["training"]
+    assert not st["preparing"] and t["ready_id"] == s.build and st["ready_models"] == ["knn"] and t["stale"]
+    assert "fit with your samples" in t["error"] and "MemoryError" in t["error"] and "ExCorr 2.0 only" in t["error"]
+    assert s.predict([{"smiles": NEW, "metal": "Cu"}], ["knn"])["training"]["id"] == s.build
+    s.prepare(["knn"])                                     # a retry that fails again: the same state
+    t = wait(s, timeout=60)["training"]
+    assert t["ready_id"] == s.build and "MemoryError" in t["error"] and "ExCorr 2.0 only" in t["error"]
+    monkeypatch.setattr(uncertainty, "Reference", real)
+    s.prepare(["knn"])
+    st = wait(s, timeout=60)
+    assert st["training"]["ready_id"].startswith(s.build + "-own-") and st["training"]["error"] is None
+    # a wanted model that fails on the first own set
+    gated_fits(monkeypatch, fail=lambda name, ts: name == "gp")
+    s2 = prediction.Service(ds, cache=config.cache_dir())
+    s2.prepare(["knn", "gp"])
+    st = wait(s2, timeout=60)
+    assert st["training"]["ready_id"] == s2.build and st["ready_models"] == ["gp", "knn"]
+    assert "Gaussian process" in st["training"]["error"]
+
+
+def check_v(st):
+    """Invariant (v) on one status snapshot."""
+    t = st["training"]
+    if t["preparing_id"]:
+        assert st["preparing"], st
+    if t["stale"] and not st["preparing"]:
+        assert t["error"], st
+    if not st["ready_models"] and not st["preparing"]:
+        assert t["error"], st
+
+
+def test_every_status_snapshot_is_consistent(ds, monkeypatch):
+    s = ready_service(ds, monkeypatch)
+    broken = {"on": False}
+    gated_fits(monkeypatch, fail=lambda name, ts: broken["on"])
+    stop, seen, errors = threading.Event(), [0], []
+
+    def poll():
+        while not stop.is_set():
+            try:
+                check_v(s.status())
+                seen[0] += 1
+            except Exception as e:                         # noqa: BLE001
+                errors.append(repr(e)[:500])
+                return
+    pollers = [threading.Thread(target=poll) for _ in range(3)]
+    for p in pollers:
+        p.start()
+    for k in range(6):                                     # changes while the pollers look
+        if k == 0:
+            add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+        broken["on"] = k in (2, 3)
+        training.save_settings(own_factor=3 + k)
+        s.training_changed()
+        wait(s, timeout=30)
+    training.save_settings(use_own=False)
+    s.training_changed()
+    wait(s, timeout=30)
+    stop.set()
+    for p in pollers:
+        p.join(30)
+    assert not errors and seen[0] > 20
+
+
+def test_a_model_that_failed_is_named_not_dropped(ds, monkeypatch):
+    """gp asked for during a refit and failing on the new set only: the answer names it in not_available."""
+    s = ready_service(ds, monkeypatch)
+    gates, started = {"knn": ev()}, {"knn": ev()}
+    gated_fits(monkeypatch, gates, started, fail=lambda name, ts: name == "gp")
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.status()
+    assert started["knn"].wait(15)
+    s.prepare(["gp"])
+    gates["knn"].set()
+    st = wait(s, timeout=30)
+    assert st["training"]["ready_id"].startswith(s.build + "-own-") and st["ready_models"] == ["knn"]
+    app = create_app(None, "no data")
+    app.dependency_overrides[routes_predict.service] = lambda: s
+    c = TestClient(app, base_url="http://127.0.0.1")
+    r = c.post("/api/predict", json={"items": [{"smiles": NEW, "metal": "Cu"}], "models": ["knn", "gp"]}, headers=H)
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["models"] == ["knn"] and res["not_available"][0]["model"] == "gp"
+    assert "boom" in res["not_available"][0]["reason"]
+    r = c.post("/api/predict", json={"items": [{"smiles": NEW, "metal": "Cu"}], "models": ["gp"]}, headers=H)
+    assert r.status_code == 400 and "boom" in r.json()["detail"]
+    full = s.predict([{"smiles": NEW, "metal": "Cu"}], ["knn"])
+    assert "not_available" not in full                    # nothing missing: the answer as before
+
+
+def test_store_readable_again_and_calibration_retried(ds, monkeypatch):
+    calls = {"n": 0}
+
+    def cal(self):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("calibration broke")
+        fake_calibration(self)
+    monkeypatch.setattr(prediction.Service, "_calibrate", cal)
+    s = prediction.Service(ds, cache=config.cache_dir())
+    s.prepare(["knn"])
+    st = wait(s, timeout=60)
+    assert not st["calibrated"]
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])       # a refit: the calibration is tried again
+    s.status()
+    st = wait(s, timeout=60)
+    assert st["calibrated"] and st["training"]["ready_id"].startswith(s.build + "-own-")
+    own_id = st["training"]["ready_id"]
+    real = own.samples
+
+    def held():
+        raise own.StoreUnavailable("held")
+    monkeypatch.setattr(own, "samples", held)
+    s.training_changed()
+    t = wait(s, timeout=30)["training"]
+    assert "cannot be read" in t["error"]
+    monkeypatch.setattr(own, "samples", real)
+    monkeypatch.setattr(prediction, "STORE_RETRY_S", 0)
+    s.status()                                             # the store reads again: the refit starts by itself
+    t = wait(s, timeout=30)["training"]
+    assert t["error"] is None and t["ready_id"] == own_id and not t["stale"]
