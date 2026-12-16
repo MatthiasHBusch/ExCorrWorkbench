@@ -640,3 +640,22 @@ def test_values_above_100_are_stored_with_a_hint(dataset):
     hints = own.check(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df, own_rows=own.empty())["hints"]
     assert any("stored, but the models do not train on" in h and "wrong column or unit" in h for h in hints)
     assert own.add(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df)["added"] == 2
+
+
+def test_a_metal_symbol_in_the_material_column_is_the_base_metal(dataset):
+    """A column "Material" (matched to the alloy) that holds a bare metal symbol gives the base metal, also for a
+    metal the release does not hold; an alloy string stays an alloy."""
+    t = table(["SMILES", "IE", "Material"], [[BTA, "70", "Pt"], ["CCO", "50", "cu"], ["CCN", "40", "brass"]])
+    m = {"isomeric_SMILES": 0, "IE": 1, "Alloy": 2}
+    c = own.check(t, m, dataset.df, own_rows=own.empty())
+    assert "material 'Pt' read as the base metal, no alloy given (1 row)" in c["notes"]
+    new = [g for g in c["messages"] if "no rows on the base metal 'Pt'" in g["text"]]
+    assert new and new[0]["kind"] == "note" and new[0]["text"].startswith("new to the data, kept as given")
+    own.add(t, m, dataset.df)
+    s = own.samples()
+    assert s["BaseMaterial"].tolist()[:2] == ["Pt", "Cu"] and s["Alloy"].tolist()[:2] == ["", ""]
+    assert s["Alloy"].tolist()[2] == "brass"
+    # an assigned base-metal column wins
+    t2 = table(["SMILES", "IE", "Material", "metal"], [[BTA, "70", "Pt", "Fe"]])
+    q = own.Prepared(t2, {"isomeric_SMILES": 0, "IE": 1, "Alloy": 2, "BaseMaterial": 3}, dataset.df).q
+    assert q["BaseMaterial"].tolist() == ["Fe"] and q["Alloy"].tolist() == ["Pt"]

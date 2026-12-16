@@ -130,7 +130,10 @@ def vocabulary(d: pd.DataFrame | None) -> dict | None:
         return _VOCAB[key]
     s = lambda c: d[c].astype(str) if c in d.columns else pd.Series("", index=d.index)
     alloy = pd.DataFrame({"a": s("Alloy").str.lower().str.strip(), "m": s("BaseMaterial"), "f": s("alloy_family")})
-    top = alloy[alloy.a != ""].value_counts().reset_index().drop_duplicates("a")      # most common (metal, family)
+    # most common (metal, family) of an alloy string; rows without a base metal (a user's sample whose alloy was not
+    # recognised; the release holds none) say nothing about it
+    known = alloy[(alloy.a != "") & ~alloy.m.isin(["", "(none)", "nan"])]
+    top = known.value_counts().reset_index().drop_duplicates("a")
     fam = pd.DataFrame({"f": s("alloy_family"), "m": s("BaseMaterial")}).value_counts().reset_index().drop_duplicates("f")
     voc = {"metals": set(s("BaseMaterial")) - {"", "(none)", "other"},
            "media": {v.lower(): v for v in set(s("medium_family")) - {"", "(none)"}},
@@ -142,7 +145,19 @@ def vocabulary(d: pd.DataFrame | None) -> dict | None:
         ph = pd.DataFrame({"m": s("BaseMaterial"), "f": s("medium_family"),
                            "p": pd.to_numeric(d["pH"], errors="coerce")}).dropna()
         voc["ph"] = {k: np.sort(g.p.to_numpy(float)) for k, g in ph.groupby(["m", "f"])}
-    _VOCAB.clear()                    # one frame at a time is enough (one build)
+    # a training set with the user's own samples (training.py): the values only their rows hold, with the row count
+    voc["own_only"] = {"metals": {}, "media": {}, "methods": {}}
+    if "own_sample" in d.columns and bool(d["own_sample"].fillna(False).astype(bool).any()):
+        mine = d["own_sample"].fillna(False).astype(bool).to_numpy()
+        for key, col, low in (("metals", "BaseMaterial", False), ("media", "medium_family", True),
+                              ("methods", "Method", True)):
+            v = s(col).to_numpy()
+            rel = {(x.lower() if low else x) for x in v[~mine]}
+            for x, n in pd.Series(v[mine]).value_counts().items():
+                k = x.lower() if low else x
+                if x not in ("", "(none)", "other", "nan") and k not in rel:
+                    voc["own_only"][key][k] = int(n)
+    _VOCAB.clear()                   # one frame at a time is enough (one build)
     _VOCAB[key] = voc
     return voc
 
@@ -311,6 +326,11 @@ def resolve_material(item: dict, voc=None, own: dict | None = None) -> tuple[dic
     return it, "alloy", ""
 
 
+def _own_only(n: int, what: str) -> str:
+    """The message for a value only the user's own samples hold (a training set with own rows)."""
+    return f"the data hold {n} row{'s' if n != 1 else ''} {what}, {'all ' if n != 1 else ''}from your samples"
+
+
 def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
     msg = []
     unused = []                       # values given but not used (unreadable or impossible): they lower the verdict
@@ -360,6 +380,8 @@ def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
         msg.append("no base metal given")
     elif voc and metal not in voc["metals"]:
         msg.append(f"the data hold no rows on the base metal {metal!r}")
+    elif voc and metal in voc.get("own_only", {}).get("metals", {}):
+        msg.append(_own_only(voc["own_only"]["metals"][metal], f"on the base metal {metal!r}"))
     if family and voc and family.lower() in voc["families"]:
         family = voc["families"][family.lower()][1]
     elif family and voc:
@@ -392,6 +414,8 @@ def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
         msg.append("no medium given")
     elif voc and mfam.lower() not in voc["media"]:
         msg.append(f"the data hold no rows in the medium {mfam!r}")
+    elif voc and mfam.lower() in voc.get("own_only", {}).get("media", {}):
+        msg.append(_own_only(voc["own_only"]["media"][mfam.lower()], f"in the medium {mfam!r}"))
     r.update(medium_family=mfam, AggressiveComponent=medium or (f"{molar:g} M {mfam}" if molar is not None else mfam),
              medium_conc_M=molar, medium_conc_basis=basis)
     # ---- concentration
@@ -461,6 +485,8 @@ def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
         if voc:
             if method.lower() in voc["methods"]:
                 method = voc["methods"][method.lower()]
+                if method.lower() in voc.get("own_only", {}).get("methods", {}):
+                    msg.append(_own_only(voc["own_only"]["methods"][method.lower()], f"measured by {method!r}"))
             else:
                 msg.append(f"the data hold no rows measured by {method!r}")
     r["Method"] = method
@@ -536,9 +562,17 @@ def _media_units(family: str, mw, eq, has_strength: bool) -> list[str]:
     return out
 
 
-def _counts(s: pd.Series) -> list[dict]:
+def _counts(s: pd.Series, mine=None) -> list[dict]:
+    """Values with their row counts, most common first; with `mine` (mask of the user's own rows, a training set
+    with own samples) also `own`: how many of those rows are the user's, where any are."""
     vc = s.astype(str).str.strip().value_counts()
-    return [{"value": k, "rows": int(n)} for k, n in vc.items() if k not in NOT_A_VALUE and n > 0]
+    out = [{"value": k, "rows": int(n)} for k, n in vc.items() if k not in NOT_A_VALUE and n > 0]
+    if mine is not None and mine.any():
+        oc = s[mine].astype(str).str.strip().value_counts()
+        for x in out:
+            if oc.get(x["value"], 0):
+                x["own"] = int(oc[x["value"]])
+    return out
 
 
 def options(d: pd.DataFrame | None) -> dict:
@@ -561,11 +595,12 @@ def options(d: pd.DataFrame | None) -> dict:
     if key in _OPTIONS:
         return {**out, **_OPTIONS[key]}
     s = lambda c: (d[c].astype(str).str.strip() if c in d.columns else pd.Series("", index=d.index))  # noqa: E731
+    mine = d["own_sample"].fillna(False).astype(bool) if "own_sample" in d.columns else None   # training.MARK
     fam = s("medium_family")
     molar = pd.to_numeric(d["medium_conc_M"], errors="coerce") if "medium_conc_M" in d.columns else \
         pd.Series(np.nan, index=d.index)
     media = []
-    for m in _counts(fam):
+    for m in _counts(fam, mine):
         mw, eq = media_static.get(m["value"], (None, None))
         has = bool(molar[fam == m["value"]].notna().any())
         media.append({**m, "molar": mw is not None, "units": _media_units(m["value"], mw, eq, has)})
@@ -608,7 +643,12 @@ def options(d: pd.DataFrame | None) -> dict:
         .drop_duplicates("k").set_index("k")["a"]
     top = a.groupby(["k", "m"]).size().sort_values(ascending=False, kind="stable").head(300)
     alloys = [{"value": spelled[k], "metal": "" if m in NOT_A_VALUE else m, "rows": int(n)} for (k, m), n in top.items()]
-    res = {"metals": _counts(s("BaseMaterial")), "methods": _counts(s("Method")), "media": media,
+    if mine is not None and mine.any():
+        oa = a[mine.reindex(a.index).to_numpy(bool)].groupby(["k", "m"]).size()
+        for x, ((k, m), _) in zip(alloys, top.items()):
+            if oa.get((k, m), 0):
+                x["own"] = int(oa[(k, m)])
+    res = {"metals": _counts(s("BaseMaterial"), mine), "methods": _counts(s("Method"), mine), "media": media,
            "media_examples": examples, "alloys": alloys}
     _OPTIONS.clear()
     _OPTIONS[key] = res
@@ -869,8 +909,8 @@ def get_own(name: str, d: pd.DataFrame, set_id: str, weights, folder=None, **set
     """(model, loaded) for a training set with own samples (training.py): the pickle stored under the set's id
     (model_file(name, set_id, ...): same id, build, settings and versions), else a fit with the weights, stored as a
     pickle only (no portable file is written or read: those are the shipped models of a release build). After a
-    fit, the files of all but the OWN_KEEP most recently used own sets of this model are removed (prune_own); the
-    files of a plain release build are never touched. info["training_set"] holds the set's id."""
+    fit, the files of all but the OWN_KEEP most recently used own sets of this model and build are removed
+    (prune_own); the files of a plain release build are never touched. info["training_set"] holds the set's id."""
     build = d.attrs.get("build", "unknown")
     if OWN_TAG not in set_id:
         raise ValueError(f"{set_id!r} is not the id of a training set with own samples")
@@ -905,9 +945,9 @@ def get_own(name: str, d: pd.DataFrame, set_id: str, weights, folder=None, **set
 
 
 def prune_own(name: str, folder=None, keep: int = OWN_KEEP) -> list[pathlib.Path]:
-    """Remove the stored files of model `name` of all but the `keep` most recently used own training sets (by the
-    newest modification time of a set's files); returns the files removed. Files of a release build (no OWN_TAG in
-    the name) are never removed."""
+    """Remove the stored files of model `name` of all but the `keep` most recently used own training sets of each
+    data build (by the newest modification time of a set's files; the build is the part of the id before OWN_TAG);
+    returns the files removed. Files of a release build (no OWN_TAG in the name) are never removed."""
     folder = pathlib.Path(folder or models_dir())
     sets: dict = {}
     for p in folder.glob(f"*{OWN_TAG}*__{name}__v*.pkl.gz"):
@@ -919,9 +959,14 @@ def prune_own(name: str, folder=None, keep: int = OWN_KEEP) -> list[pathlib.Path
         except OSError:
             continue
         sets.setdefault(sid, []).append((t, p))
-    order = sorted(sets, key=lambda s: max(t for t, _ in sets[s]), reverse=True)
+    by_build: dict = {}
+    for sid in sets:
+        by_build.setdefault(sid.split(OWN_TAG, 1)[0], []).append(sid)
+    old = []
+    for ids in by_build.values():
+        old += sorted(ids, key=lambda s: max(t for t, _ in sets[s]), reverse=True)[keep:]
     gone = []
-    for sid in order[keep:]:
+    for sid in old:
         for _, p in sets[sid]:
             try:
                 p.unlink()

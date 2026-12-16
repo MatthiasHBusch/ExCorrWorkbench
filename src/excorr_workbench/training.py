@@ -6,7 +6,8 @@ and anyone (the page, a campaign, an agent tool) can ask for the training set of
                                                            campaign id: they are kept, and ignored here)
     build(release, spec, samples=None, labels=None) -> TrainingSet
           the release rows of modeling.rows.load unchanged, followed by the usable own samples (a readable structure
-          and a value; rows without a base metal or medium count, with those inputs missing) in the same columns and
+          and a finite IE of at most 100; a sample without a base metal or medium is used, that input coded as the
+          category "(none)", the code a query without it gets) in the same columns and
           dtypes, with y = IP (scale.ip_of: IE capped at 99.99 from above only, negative IE kept), paper_group
           "own:<batch>", the marker column own_sample, and row weights (1 for a release row, own_factor for an own row)
     set_id                                                 the release build id alone when no own row is used (then
@@ -52,9 +53,11 @@ INPUTS = ["isomeric_SMILES", "flat_SMILES", "active_metal", "log_conc_mM", "Temp
 # ---------------------------------------------------------------------------------------------- the spec
 def check_factor(value) -> float:
     """own_factor as a float between FACTOR_MIN and FACTOR_MAX; ValueError with the reason in words."""
+    if isinstance(value, bool):
+        raise ValueError(f"The weight of your samples must be a number, not {value!r}.")
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"The weight of your samples must be a number, not {value!r}.") from None
     if not math.isfinite(f):
         raise ValueError("The weight of your samples must be a finite number.")
@@ -63,7 +66,7 @@ def check_factor(value) -> float:
                          "\"use my samples\".")
     if not FACTOR_MIN <= f <= FACTOR_MAX:
         raise ValueError(f"The weight of your samples must lie between {FACTOR_MIN:g} and {FACTOR_MAX:g} "
-                         f"(one sample counting as that many rows of ExCorr 2.0); {f:g} was given.")
+                         f"(one sample counting as that many rows of ExCorr 2.0); {f:.12g} was given.")
     return f
 
 
@@ -78,9 +81,13 @@ def spec(obj=None, **over) -> dict:
 
 
 def settings() -> dict:
-    """The user's training-set settings from config.json (key "training"); a missing or unusable value gives the
-    default."""
-    raw = config.load().get(CONFIG_KEY)
+    """The user's training-set settings from config.json (key "training"); a missing or unusable value (also a
+    config.json that is damaged or not a JSON object) gives the default. Never raises."""
+    try:
+        cfg = config.load()
+    except Exception:                                  # noqa: BLE001 - settings must always be readable
+        cfg = {}
+    raw = cfg.get(CONFIG_KEY) if isinstance(cfg, dict) else None
     raw = raw if isinstance(raw, dict) else {}
     out = dict(DEFAULTS)
     if isinstance(raw.get("use_own"), bool):
@@ -93,7 +100,8 @@ def settings() -> dict:
 
 
 def save_settings(use_own=None, own_factor=None) -> dict:
-    """Change the settings (None: keep); the other keys of config.json stay as they are. Returns the new settings."""
+    """Change the settings (None: keep); the other keys of config.json stay as they are (a config.json that is not a
+    JSON object holds no settings of the workbench and is replaced). Returns the new settings."""
     cur = settings()
     if use_own is not None:
         if not isinstance(use_own, bool):
@@ -102,6 +110,7 @@ def save_settings(use_own=None, own_factor=None) -> dict:
     if own_factor is not None:
         cur["own_factor"] = check_factor(own_factor)
     cfg = config.load()
+    cfg = cfg if isinstance(cfg, dict) else {}
     cfg[CONFIG_KEY] = {"use_own": cur["use_own"], "own_factor": cur["own_factor"]}
     config.save(cfg)
     return cur
@@ -112,15 +121,36 @@ def _blank(v) -> bool:
     return v is None or (isinstance(v, float) and math.isnan(v)) or (isinstance(v, str) and not v.strip())
 
 
-def usable(samples: pd.DataFrame) -> np.ndarray:
-    """Mask of the stored samples a model can learn from: a readable structure and a finite value."""
+IE_MAX = 100.0                 # an IE above 100 % is no inhibition efficiency: such a sample is not trained on
+
+
+def _reasons(samples: pd.DataFrame) -> list[str]:
+    """Per stored sample: why a model cannot learn from it ("" if it can)."""
     if samples is None or not len(samples):
-        return np.zeros(0, bool)
+        return []
     ok = samples["smiles_ok"].fillna(False).astype(bool).to_numpy() if "smiles_ok" in samples.columns else \
         np.ones(len(samples), bool)
     struct = samples["isomeric_SMILES"].astype(object).map(lambda v: not _blank(v)).to_numpy(bool)
     ie = pd.to_numeric(samples["IE"], errors="coerce").to_numpy(float)
-    return ok & struct & np.isfinite(ie)
+    out = []
+    for o, s, v in zip(ok, struct, ie):
+        out.append("no readable structure" if not (o and s) else "no finite IE value" if not np.isfinite(v) else
+                   "IE above 100 %" if v > IE_MAX else "")
+    return out
+
+
+def usable(samples: pd.DataFrame) -> np.ndarray:
+    """Mask of the stored samples a model can learn from: a readable structure and a finite IE of at most 100."""
+    return np.array([not r for r in _reasons(samples)], dtype=bool)
+
+
+def skipped(samples: pd.DataFrame) -> list[dict]:
+    """The stored samples a model cannot learn from, counted by reason: [{"reason", "rows"}] (empty if none)."""
+    counts: dict = {}
+    for r in _reasons(samples):
+        if r:
+            counts[r] = counts.get(r, 0) + 1
+    return [{"reason": k, "rows": n} for k, n in counts.items()]
 
 
 def _missing(dtype, n: int) -> pd.Series:
@@ -244,12 +274,14 @@ def set_id(build: str, own: pd.DataFrame | None, weights=None) -> str:
 # ---------------------------------------------------------------------------------------------- the training set
 class TrainingSet:
     """frame: the rows to fit on (the release frame itself when no own row is used); weights: None (every row 1)
-    or one per row; id; own_rows: own samples in the frame; own_in_store: samples in the store; spec. Filled by the
-    prediction service: ref (uncertainty.Reference) and models (name -> fitted model)."""
+    or one per row; id; own_rows: own samples in the frame; own_in_store: samples in the store; own_skipped: the
+    stored samples left out, by reason (skipped()); spec. Filled by the prediction service: ref
+    (uncertainty.Reference) and models (name -> fitted model)."""
 
-    def __init__(self, frame, weights, id_, build, spec_, own_rows_=0, own_in_store=0):
+    def __init__(self, frame, weights, id_, build, spec_, own_rows_=0, own_in_store=0, own_skipped=None):
         self.frame, self.weights, self.id, self.build = frame, weights, id_, build
         self.spec, self.own_rows, self.own_in_store = spec_, int(own_rows_), int(own_in_store)
+        self.own_skipped = list(own_skipped or [])
         self.ref = None
         self.models: dict = {}
 
@@ -273,7 +305,8 @@ class TrainingSet:
 def build(release: pd.DataFrame, spec_=None, samples: pd.DataFrame | None = None,
           labels: dict | None = None) -> TrainingSet:
     """The training set of a spec on the release rows (modeling.rows.load). samples: the own samples (default: the
-    store, own.samples(), when the spec uses them); labels: batch id -> label (default: own.batches())."""
+    store, own.samples(), when the spec uses them); labels: batch id -> label (default: own.batches()). A store
+    that cannot be read raises (own.StoreUnavailable): never read as "no samples"."""
     sp = spec(spec_)
     b = release.attrs.get("build", "unknown")
     if not sp["use_own"]:
@@ -284,8 +317,9 @@ def build(release: pd.DataFrame, spec_=None, samples: pd.DataFrame | None = None
     if labels is None:
         labels = {x["id"]: x.get("label") or x["id"] for x in own_store.batches()} if len(samples) else {}
     mine, w = own_rows(samples, release, labels, sp["own_factor"])
+    left_out = skipped(samples)
     if not len(mine):
-        return TrainingSet(release, None, b, b, sp, 0, len(samples))
+        return TrainingSet(release, None, b, b, sp, 0, len(samples), left_out)
     rel = release.copy()
     for c in release.columns:                       # one category list per column: the release's, then new ones
         if not isinstance(release[c].dtype, pd.CategoricalDtype):
@@ -303,7 +337,7 @@ def build(release: pd.DataFrame, spec_=None, samples: pd.DataFrame | None = None
     sid = set_id(b, mine, w)
     frame.attrs = dict(release.attrs)
     frame.attrs.update(training_set=sid, own_rows=int(len(mine)), own_factor=sp["own_factor"])
-    return TrainingSet(frame, weights, sid, b, sp, len(mine), len(samples))
+    return TrainingSet(frame, weights, sid, b, sp, len(mine), len(samples), left_out)
 
 
 def store_signature():

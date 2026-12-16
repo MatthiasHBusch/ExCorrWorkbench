@@ -98,29 +98,50 @@
   /* ---- stage 2: whether the models of the page Predict use the samples (training set, see training.py) ---- */
   function fitTime(s) { return s >= 90 ? "about " + Math.round(s / 60) + " min" : "about " + s + " s"; }
 
-  function loadTraining() {
-    return EXR.api("predict/status").then(function (st) {
-      var t = st.training, el = document.getElementById("o-train");
-      if (!t || !el) return;
-      var link = '<a href="predict.html">Predict</a>';
-      var stored = t.own_in_store != null ? t.own_in_store : (ST ? ST.samples : 0);
-      if (!t.use_own) {
-        el.innerHTML = (stored ? "Your samples are stored, but the models of the page " + link + " do not use them " +
-          "at the moment" : "The models of the page " + link + " will not use samples you add") +
-          " (switched off there: \"use my samples\").";
-        return;
-      }
-      if (!stored) {
-        el.innerHTML = "When you add samples, the models of the page " + link + " are refitted with them (each sample " +
-          "counts " + esc(String(t.own_factor)) + " times a row of ExCorr 2.0; the switch and the weight are on that page).";
-        return;
-      }
-      el.innerHTML = "The models of the page " + link + " are fitted on ExCorr 2.0 and your samples, each sample " +
-        "counting " + esc(String(t.own_factor)) + " times a row of ExCorr 2.0 (the switch and the weight are on that " +
-        "page; the expected error there stays the one of ExCorr 2.0 alone)." +
+  /* The state of the training with the two settings, which can be changed here as on the page Predict. */
+  function renderTraining(st, err) {
+    var t = st.training, el = document.getElementById("o-train");
+    if (!t || !el) return;
+    var link = '<a href="predict.html">Predict</a>';
+    var stored = t.own_in_store != null ? t.own_in_store : (ST ? ST.samples : 0);
+    var range = t.factor_range || [1, 50];
+    var use = '<label title="Fit the models on ExCorr 2.0 together with your samples"><input type="checkbox" ' +
+      'id="o-use"' + (t.use_own ? " checked" : "") + (t.fixed ? " disabled" : "") + "> use my samples for the models</label>";
+    var weight = 'each sample counts <input type="number" id="o-weight" class="rownum" min="' + esc(String(range[0])) +
+      '" max="' + esc(String(range[1])) + '" step="0.5" value="' + esc(String(t.own_factor)) + '"' +
+      (t.use_own && !t.fixed ? "" : " disabled") + ' title="weight of one of your samples relative to one row of ' +
+      "ExCorr 2.0 (" + esc(String(range[0])) + " to " + esc(String(range[1])) + ')"> times a row of ExCorr 2.0';
+    var text;
+    if (!t.use_own) {
+      text = stored ? "Your samples are stored, but the models of the page " + link + " do not use them at the moment."
+        : "The models of the page " + link + " will not use samples you add.";
+    } else if (!stored) {
+      text = "When you add samples, the models of the page " + link + " are refitted with them.";
+    } else {
+      text = "The models of the page " + link + " are fitted on ExCorr 2.0 and your samples (the expected error " +
+        "there stays the one of ExCorr 2.0 alone)." +
         (t.ready ? " The models ready now: " + esc(t.ready.label) + "." : "") +
-        (t.stale ? " A refit with the current samples is running in the background." : "");
-    }).catch(function () { /* the line stays empty */ });
+        (t.stale ? " A refit with the current samples and settings is running in the background." : "");
+    }
+    el.innerHTML = text + '<span class="train-set">' + use + " · " + weight + "</span>" +
+      (err ? ' <span class="warn">' + esc(err) + "</span>" : "");
+    var u = document.getElementById("o-use"), w = document.getElementById("o-weight");
+    if (u) u.onchange = function () { setTraining({ use_own: u.checked }, st); };
+    if (w) w.onchange = function () {
+      var v = parseFloat(String(w.value).replace(",", "."));
+      if (!isFinite(v)) { w.value = t.own_factor; return; }
+      if (v !== t.own_factor) setTraining({ own_factor: v }, st);
+    };
+  }
+
+  function setTraining(body, before) {
+    EXR.api("predict/training", body).then(function (st) { renderTraining(st, ""); })
+      .catch(function (e) { renderTraining(before, e.message); });
+  }
+
+  function loadTraining() {
+    return EXR.api("predict/status").then(function (st) { renderTraining(st, ""); })
+      .catch(function () { /* the line stays empty */ });
   }
 
   function refitText(m) {

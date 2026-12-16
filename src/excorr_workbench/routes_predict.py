@@ -1,6 +1,7 @@
 """API of the prediction page: preparing the models of the loaded build (background), predicting with the uncertainty
 metrics, reading a table of queries and saving the results. See prediction.py."""
 import threading
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -47,6 +48,8 @@ def service(request: Request, ds: Dataset = Depends(dataset)) -> prediction.Serv
     with _LOCK:
         svc = getattr(request.app.state, "prediction", None)
         if svc is None or svc.ds is not ds:
+            if svc is not None:
+                svc.close()                # its thread stops at its next step and writes only into the old service
             svc = request.app.state.prediction = prediction.Service(ds)
     return svc
 
@@ -71,14 +74,19 @@ def prepare(q: Prepare, svc: prediction.Service = Depends(service)):
 
 
 class Training(BaseModel):
-    use_own: bool | None = None
-    own_factor: float | None = None
+    use_own: Any = None              # checked strictly below: JSON true or false
+    own_factor: Any = None           # checked strictly below: a JSON number
 
 
 @router.post("/training")
 def set_training(q: Training, svc: prediction.Service = Depends(service)):
     """Change the training-set settings (use my samples, their weight; training.py) and refit in the background;
-    the ready models answer until the new ones are ready. Returns the status (its `training` part)."""
+    the ready models answer until the new ones are ready. With no change (an empty body) it retries a refit that
+    failed. Returns the status (its `training` part). Types are strict: "off", 1 or "3" are refused (422)."""
+    if q.use_own is not None and not isinstance(q.use_own, bool):
+        raise HTTPException(422, f"use_own must be true or false, not {q.use_own!r}.")
+    if q.own_factor is not None and (isinstance(q.own_factor, bool) or not isinstance(q.own_factor, (int, float))):
+        raise HTTPException(422, f"The weight of your samples must be a number, not {q.own_factor!r}.")
     if svc.spec is not None:
         raise HTTPException(409, "This service uses a fixed training set.")
     try:

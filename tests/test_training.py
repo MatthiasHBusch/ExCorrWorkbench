@@ -190,7 +190,7 @@ def test_a_heavily_weighted_own_sample_pulls_the_model(d):
     q, _ = predict.build_queries([{"smiles": BTA, "metal": "Cu", "medium": "3.5 % NaCl", "conc_mM": "5",
                                    "temperature_C": "30"}], d)
     own_y = float(ts.frame["y"].iloc[-1])
-    for name in ("knn", "gp"):
+    for name in ("knn", "gp", "rf", "lgbm_fp"):          # rf and lgbm_fp: a few seconds on these rows
         plain = predict.fit(name, d).predict(q)[0][0]
         mine = predict.fit(name, ts.frame, weights=ts.weights).predict(q)[0][0]
         assert abs(mine - own_y) < abs(plain - own_y), name
@@ -382,3 +382,305 @@ def test_the_routes(ds, monkeypatch, table_file):
     rm = c2.delete(f"/api/own/batches/{bid}", headers=H).json()
     assert rm["removed"] == 1 and rm["models"]["use_own"] is True
     assert wait(s)["training"]["ready_id"] == s.build
+
+
+# =============================================================================================== (7) the state machine
+# The audit of a79fae4 (findings 1-4): each test below failed on that commit. The fits are gated with events, never
+# synchronised by sleeping; every wait has a timeout, so a bug makes a test fail, not hang.
+def gated_fits(monkeypatch, gates=None, started=None, fail=None):
+    """Service._fit with, for sets with own rows, an event to wait for per model (gates), an event set when that fit
+    begins (started) and a failure (fail(name, ts) True: RuntimeError). Returns the log of (set id, model)."""
+    real = prediction.Service._fit
+    log = []
+
+    def fit(self, name, ts=None):
+        ts = ts or self._building
+        log.append((ts.id, name))
+        if ts.own_rows:
+            if started and name in started:
+                started[name].set()
+            if gates and name in gates:
+                assert gates[name].wait(15)
+            if fail and fail(name, ts):
+                raise RuntimeError("boom")
+        return real(self, name, ts)
+    monkeypatch.setattr(prediction.Service, "_fit", fit)
+    return log
+
+
+def ready_service(ds, monkeypatch, names=("knn",)):
+    monkeypatch.setattr(prediction.Service, "_calibrate", fake_calibration)
+    s = prediction.Service(ds, cache=config.cache_dir())
+    s.prepare(list(names))
+    st = wait(s, timeout=60)
+    assert st["ready_models"] == sorted(names) and st["training"]["ready_id"] == s.build
+    return s
+
+
+def ev(n=1):
+    return [threading.Event() for _ in range(n)] if n > 1 else threading.Event()
+
+
+def test_finding1_an_abandoned_set_never_satisfies_another(ds, monkeypatch):
+    """B (own samples) fits knn, then gp; while gp runs the samples are switched off: the loop returns to the ready
+    set A and fits gp and rf for A. On a79fae4 the "done" step model:gp of B counted for A: endless loop."""
+    s = ready_service(ds, monkeypatch)
+    gates, started = {"knn": ev(), "gp": ev()}, {"knn": ev(), "gp": ev()}
+    log = gated_fits(monkeypatch, gates, started)
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.status()                                             # the store changed: B is prepared
+    assert started["knn"].wait(15)
+    s.prepare(["gp", "rf"])                                # asked for while B is prepared
+    gates["knn"].set()
+    assert started["gp"].wait(15)                          # B's gp fit runs
+    training.save_settings(use_own=False)
+    s.status()                                             # back to A's spec
+    gates["gp"].set()
+    st = wait(s, timeout=15)
+    assert not st["preparing"], "the preparation did not end"
+    assert st["ready_models"] == ["gp", "knn", "rf"] and st["training"]["ready_id"] == s.build
+    assert not st["training"]["stale"] and st["training"]["preparing_id"] is None
+    steps = {x["step"]: x for x in st["steps"]}
+    assert all(steps[f"model:{n}"]["set"] == s.build and steps[f"model:{n}"]["state"] == "done" for n in ("gp", "rf"))
+    assert (s.build, "gp") in log and (s.build, "rf") in log
+
+
+def test_finding2_a_failed_fit_keeps_the_ready_set(ds, monkeypatch):
+    """gp fails for sets with own rows: the ready set (knn and gp) stays and keeps answering with both models, the
+    status says why, and an empty POST /api/predict/training retries. On a79fae4 the own set replaced it without gp."""
+    s = ready_service(ds, monkeypatch, ("knn", "gp"))
+    broken = {"gp": True}
+    gated_fits(monkeypatch, fail=lambda name, ts: broken.get(name, False))
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.status()
+    st = wait(s, timeout=30)
+    t = st["training"]
+    assert not st["preparing"] and t["ready_id"] == s.build and st["ready_models"] == ["gp", "knn"]
+    assert t["stale"] and t["preparing_id"] is None and t["failed_id"].startswith(s.build + "-own-")
+    assert "failed at the step" in t["error"] and "Gaussian process" in t["error"] and "boom" in t["error"]
+    assert "ExCorr 2.0 only keep answering" in t["error"]
+    res = s.predict([{"smiles": NEW, "metal": "Cu", "medium": "3.5 % NaCl"}], ["knn", "gp"])
+    assert res["models"] == ["knn", "gp"] and res["training"]["id"] == s.build
+    assert s.prepare(["knn", "gp"])["training"]["ready_id"] == s.build      # no change: retried, fails again
+    assert wait(s, timeout=30)["training"]["error"]
+    broken["gp"] = False
+    app = create_app(None, "no data")
+    app.dependency_overrides[routes_predict.service] = lambda: s
+    r = TestClient(app, base_url="http://127.0.0.1").post("/api/predict/training", json={}, headers=H)
+    assert r.status_code == 200
+    st = wait(s, timeout=30)
+    t = st["training"]
+    assert t["ready_id"].startswith(s.build + "-own-") and t["error"] is None and not t["stale"]
+    assert st["ready_models"] == ["gp", "knn"]
+
+
+def test_finding3_one_thread_only_the_owner_clears_the_flag(ds, monkeypatch):
+    """A thread that has finished its work but not yet ended must not clear the flag of the thread started after
+    it. On a79fae4 it did, and the next change started a second thread."""
+    s = ready_service(ds, monkeypatch)
+    hold, held = ev(2)
+    orig = prediction.Service._loop
+    first = [True]
+
+    def loop(self, *a):
+        orig(self, *a)
+        if first[0]:
+            first[0] = False
+            held.set()
+            assert hold.wait(15)                           # finished, its finally not yet run
+    monkeypatch.setattr(prediction.Service, "_loop", loop)
+    gates, started = {"knn": ev()}, {"knn": ev()}
+    gated_fits(monkeypatch, gates, started)
+    s.training_changed()                                   # T1: nothing to do, ends
+    assert held.wait(15)
+    t1 = s._thread
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.training_changed()                                   # T2, started while T1 has not ended
+    assert started["knn"].wait(15) and s._thread is not t1
+    hold.set()
+    t1.join(15)
+    assert not t1.is_alive()
+    assert s._running, "the first thread cleared the flag of the second"
+    training.save_settings(own_factor=9)
+    s.training_changed()
+    assert sum(t.name == "excorr-prediction" and t.is_alive() for t in threading.enumerate()) == 1
+    gates["knn"].set()
+    st = wait(s, timeout=30)
+    assert st["training"]["ready_id"] == training.build(s.d, {"own_factor": 9}).id
+
+
+def test_finding4_a_failed_reference_leaves_no_phantom_refit(ds, monkeypatch):
+    """The reference of the own set fails: no pending set is left (preparing_id None while nothing prepares), the
+    status says why, no model of that set is fitted, and asking again retries. On a79fae4 preparing_id stayed set."""
+    s = ready_service(ds, monkeypatch)
+    log = gated_fits(monkeypatch)
+    real = uncertainty.Reference
+
+    def bad(frame):
+        if training.MARK in frame.columns:
+            raise MemoryError("no memory")
+        return real(frame)
+    monkeypatch.setattr(uncertainty, "Reference", bad)
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.status()
+    st = wait(s, timeout=30)
+    t = st["training"]
+    assert not st["preparing"] and t["preparing_id"] is None and t["preparing"] is None
+    assert t["stale"] and t["ready_id"] == s.build and "reference" in t["error"] and "MemoryError" in t["error"]
+    assert not [x for x in log if x[0] != s.build]                     # its models were not fitted
+    monkeypatch.setattr(uncertainty, "Reference", real)
+    s.prepare(["knn"])                                                 # asking again retries
+    st = wait(s, timeout=30)
+    assert st["training"]["ready_id"].startswith(s.build + "-own-") and st["training"]["error"] is None
+
+
+def test_a_store_that_cannot_be_read_is_an_error_not_an_empty_set(ds, monkeypatch):
+    """own.samples() raises StoreUnavailable (another program holds the file): the status still answers, the ready
+    set (with the samples) keeps answering, the error says so, and a retry after the file is free goes on. Never a
+    silent switch to "no own samples"."""
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    monkeypatch.setattr(prediction.Service, "_calibrate", fake_calibration)
+    s = prediction.Service(ds, cache=config.cache_dir())
+    s.prepare(["knn"])
+    st = wait(s, timeout=60)
+    own_id = st["training"]["ready_id"]
+    assert own_id.startswith(s.build + "-own-")
+    real = own.samples
+
+    def held():
+        raise own.StoreUnavailable("the file is held by another program")
+    monkeypatch.setattr(own, "samples", held)
+    s._store_count = (None, 0)                             # the next status reads the store again
+    st = s.status()
+    assert st["training"]["own_in_store"] is None
+    s.training_changed()
+    st = wait(s, timeout=30)
+    t = st["training"]
+    assert t["ready_id"] == own_id and t["stale"] and not st["preparing"] and t["preparing_id"] is None
+    assert "cannot be read at the moment" in t["error"] and "keep answering" in t["error"]
+    assert s.predict([{"smiles": NEW, "metal": "Cu"}], ["knn"])["training"]["id"] == own_id
+    # a first start while the store is held: ExCorr 2.0 alone answers, and the error says why
+    s2 = prediction.Service(ds, cache=config.cache_dir())
+    s2.prepare(["knn"])
+    t2 = wait(s2, timeout=60)["training"]
+    assert t2["ready_id"] == s2.build and t2["stale"] and "cannot be read" in t2["error"]
+    monkeypatch.setattr(own, "samples", real)
+    s.training_changed()                                   # the retry
+    t = wait(s, timeout=30)["training"]
+    assert t["ready_id"] == own_id and t["error"] is None and not t["stale"]
+    s2.prepare(["knn"])
+    t2 = wait(s2, timeout=30)["training"]
+    assert t2["ready_id"] == own_id and t2["error"] is None
+
+
+def test_a_closed_service_stops_and_writes_nothing_more(ds, monkeypatch):
+    """A new data file gives a new service (routes_predict.service closes the old one): the old thread finishes the
+    fit that runs, starts no other one, and ends."""
+    s = ready_service(ds, monkeypatch, ("knn", "gp"))
+    gates, started = {"knn": ev()}, {"knn": ev()}
+    log = gated_fits(monkeypatch, gates, started)
+    add([[NEW, "Cu", "3.5 % NaCl", "1", "25", "99"]])
+    s.status()
+    assert started["knn"].wait(15)
+    t = s._thread
+    s.close()
+    gates["knn"].set()
+    t.join(15)
+    assert not t.is_alive() and not s._running and s.pending is None
+    assert [n for i, n in log if i != s.build] == ["knn"]              # gp of the own set never started
+    s.training_changed()
+    assert not s._running                                              # a closed service never starts again
+
+
+# =============================================================================================== (8) what the page says
+def test_messages_options_and_verdict_count_own_rows(d):
+    add([[NEW, "Pt", "0.5 M H2SO4", "1", "25", "60"], [BTA, "Pt", "0.5 M H2SO4", "2", "25", "70"],
+         [BTA, "Cu", "3.5 % NaCl", "1", "25", "80"]], label="lab")
+    ts = training.build(d, {"own_factor": 3})
+    item = {"smiles": NEW, "metal": "Pt", "medium": "0.5 M H2SO4", "conc_mM": "1"}
+    assert "the data hold no rows on the base metal 'Pt'" in predict.build_queries([item], d)[1][0]
+    msgs = predict.build_queries([item], ts.frame)[1][0]
+    assert "the data hold 2 rows on the base metal 'Pt', all from your samples" in msgs
+    assert "the data hold 2 rows in the medium 'H2SO4', all from your samples" in msgs
+    assert not any("your samples" in m for m in predict.build_queries([dict(item, metal="Cu", medium="3.5 % NaCl")],
+                                                                      ts.frame)[1][0])
+    o = predict.options(ts.frame)
+    pt = next(m for m in o["metals"] if m["value"] == "Pt")
+    cu = next(m for m in o["metals"] if m["value"] == "Cu")
+    assert pt["rows"] == 2 and pt["own"] == 2 and cu["own"] == 1 and cu["rows"] > 1
+    assert all("own" not in m for m in predict.options(d)["metals"])           # the release: as before
+    rec = uncertainty.assess(predict.build_queries([item], ts.frame)[0], reference=uncertainty.Reference(ts.frame))[0]
+    why = " | ".join(rec["domain"]["reasons"])
+    assert "only 2 rows from 1 papers on Pt in H2SO4 (2 of them from your samples" in why
+    rows_ = next(m for m in rec["sections"]["conditions"] if m["name"] == "rows_metal_medium")
+    assert "2 of them from your samples" in rows_["context"]
+
+
+def test_ie_above_100_and_unusable_samples_are_skipped_and_counted(d):
+    add([[BTA, "Cu", "3.5 % NaCl", "1", "25", "80"], [NEW, "Cu", "3.5 % NaCl", "1", "25", "90"]])
+    s = own.samples().copy()
+    s.loc[0, "IE"] = 150.0
+    ts = training.build(d, {"own_factor": 3}, samples=s)
+    assert ts.own_rows == 1 and ts.own_skipped == [{"reason": "IE above 100 %", "rows": 1}]
+    s.loc[1, "IE"] = np.inf
+    ts = training.build(d, {"own_factor": 3}, samples=s)
+    assert ts.frame is d and sorted(x["reason"] for x in ts.own_skipped) == ["IE above 100 %", "no finite IE value"]
+    assert training.build(d, {"own_factor": 3}).own_skipped == []
+
+
+def test_settings_survive_any_config_file():
+    f = config.config_dir() / "config.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    for text in ("[1, 2]", "{damaged", '"x"', "null", '{"training": [1]}', '{"training": {"own_factor": true}}',
+                 '{"training": {"own_factor": 1e400}}'):
+        f.write_text(text, encoding="utf-8")
+        assert training.settings() == {"use_own": True, "own_factor": 3.0}, text
+    f.write_text("[1, 2]", encoding="utf-8")
+    assert training.save_settings(own_factor=4)["own_factor"] == 4.0
+    config.save({"data": "C:/x.parquet", "training": "nonsense"})
+    training.save_settings(use_own=False)
+    assert config.load() == {"data": "C:/x.parquet", "training": {"use_own": False, "own_factor": 3.0}}
+    with pytest.raises(ValueError, match="50.0000001 was given"):
+        training.check_factor(50.0000001)
+    for bad in (True, 10 ** 400, [3]):
+        with pytest.raises(ValueError):
+            training.check_factor(bad)
+
+
+def test_the_route_types_are_strict(ds, monkeypatch):
+    s = ready_service(ds, monkeypatch)
+    app = create_app(None, "no data")
+    app.dependency_overrides[routes_predict.service] = lambda: s
+    c = TestClient(app, base_url="http://127.0.0.1")
+    for body in ({"use_own": "off"}, {"use_own": 1}, {"use_own": "true"}, {"own_factor": True}, {"own_factor": "3"},
+                 {"own_factor": [3]}):
+        r = c.post("/api/predict/training", json=body, headers=H)
+        assert r.status_code == 422 and isinstance(r.json()["detail"], str), body
+    assert training.settings() == {"use_own": True, "own_factor": 3.0}
+    assert c.post("/api/predict/training", json={"own_factor": 4}, headers=H).json()["training"]["own_factor"] == 4.0
+
+
+def test_own_files_are_pruned_per_build(tmp_path):
+    folder = tmp_path / "models"
+    folder.mkdir()
+    t = time.time() - 1000
+    for b in ("aaa", "bbb"):
+        for k in range(3):
+            p = folder / f"{b}-own-{k:010d}__knn__v1.pkl.gz"
+            p.write_bytes(b"x")
+            os.utime(p, (t + k + (100 if b == "aaa" else 0), t + k + (100 if b == "aaa" else 0)))
+    gone = sorted(p.name for p in predict.prune_own("knn", folder))
+    assert gone == ["aaa-own-0000000000__knn__v1.pkl.gz", "bbb-own-0000000000__knn__v1.pkl.gz"]
+
+
+def test_an_own_alloy_without_a_base_metal_gives_no_base_metal(d):
+    """A sample whose alloy was not recognised has no base metal: a query with that alloy string must not get the
+    base metal "(none)" from it."""
+    add([[BTA, "Cu", "3.5 % NaCl", "1", "25", "80"], [NEW, "Cu", "3.5 % NaCl", "1", "25", "90"]])
+    s = own.samples().copy()
+    s.loc[0, "BaseMaterial"] = ""
+    s.loc[0, "Alloy"] = "Sonderwerkstoff 7"
+    ts = training.build(d, {"own_factor": 3}, samples=s)
+    q, msgs = predict.build_queries([{"smiles": NEW, "alloy": "Sonderwerkstoff 7", "medium": "3.5 % NaCl"}], ts.frame)
+    assert not any("(none) taken from the alloy" in m for m in msgs[0])
+    assert "sonderwerkstoff 7" not in predict.vocabulary(ts.frame)["alloys"]

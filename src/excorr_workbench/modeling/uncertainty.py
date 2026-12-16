@@ -365,6 +365,15 @@ def _chemistry(q, ref: Reference, sims, k):
     return out, nn
 
 
+def _own_part(ref: Reference, mask) -> str:
+    """"; 3 of them from your samples (each import counts as one paper)" where the user's own samples are among the
+    rows of mask (a training set with own rows, training.py); "" otherwise."""
+    k = int((mask & ref.own).sum())
+    if not k:
+        return ""
+    return f"; {k} of them from your samples (each import counts as one paper)"
+
+
 def _conditions(q, ref: Reference, sims, gp):
     out, info = [], {"reasons": []}
     metal, medium = _txt(q["BaseMaterial"]), _txt(q["medium_family"])
@@ -378,14 +387,15 @@ def _conditions(q, ref: Reference, sims, gp):
             continue
         n, p = ref.support(mask)
         out.append(metric(f"rows_{label.replace(' ', '_')}", n, "rows", f"training rows with this {label} ({val})",
-                          f"from {p} papers"))
+                          f"from {p} papers" + _own_part(ref, mask)))
     pair = m_metal & (ref.medium == medium) if medium else m_metal
     n_pair, p_pair = ref.support(pair)
     info.update(metal=metal, medium=medium, method=method, n_metal=int(m_metal.sum()), n_pair=n_pair, p_pair=p_pair,
-                method_known=bool(method) and bool((ref.method == method).any()))
+                method_known=bool(method) and bool((ref.method == method).any()),
+                own_pair=int((pair & ref.own).sum()), own_metal=int((m_metal & ref.own).sum()))
     out.append(metric("rows_metal_medium", n_pair, "rows",
                       f"training rows on {metal or '?'} in {medium or 'any medium (medium not given)'}",
-                      f"from {p_pair} papers"))
+                      f"from {p_pair} papers" + _own_part(ref, pair)))
     # numeric conditions against the rows on the same metal and medium (else the same metal)
     base = pair if n_pair else m_metal
     where = f"{metal} in {medium}" if n_pair and medium else (metal or "all rows")
@@ -643,7 +653,9 @@ def _domain(q, nn, cinfo) -> dict:
         if not cinfo["medium"]:
             why.append("medium not given")
         elif cinfo["n_pair"] < MIN_ROWS or cinfo["p_pair"] < MIN_PAPERS:
-            why.append(f"only {cinfo['n_pair']} rows from {cinfo['p_pair']} papers on {cinfo['metal']} in {cinfo['medium']}")
+            why.append(f"only {cinfo['n_pair']} rows from {cinfo['p_pair']} papers on {cinfo['metal']} in {cinfo['medium']}"
+                       + (f" ({cinfo['own_pair']} of them from your samples, each import counting as one paper)"
+                          if cinfo.get("own_pair") else ""))
         if not _given(q.get("conc_mM")) and not q.get("conc_not_used"):
             why.append("concentration not given (the efficiency depends on it strongly)")
         unused = q.get("inputs_not_used")
@@ -660,6 +672,12 @@ def _domain(q, nn, cinfo) -> dict:
             reasons.append("conditions borderline: " + "; ".join(why))
         else:
             reasons.append("conditions inside")
+        own_n = cinfo.get("own_pair")             # the pair is the metal alone when no medium is given
+        named = cinfo["medium"] and (cinfo["n_pair"] < MIN_ROWS or cinfo["p_pair"] < MIN_PAPERS)   # said above
+        if own_n and not named:
+            reasons.append(f"{own_n} of the {cinfo['n_pair']} rows on {cinfo['metal']}"
+                           + (f" in {cinfo['medium']}" if cinfo["medium"] else "") + " are from your samples "
+                           "(each import counts as one paper)")
     order = {"inside": 0, "borderline": 1, "outside": 2}
     verdict = max((chem, cond), key=order.get)
     if verdict == "inside":

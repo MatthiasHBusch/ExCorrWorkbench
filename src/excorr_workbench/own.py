@@ -997,6 +997,24 @@ def _release_key(release, given=None):
     return f"{s}:{len(release)}" if s and s != "unknown" else None
 
 
+
+# element symbols of metals: a material given as one of them alone is the base metal (the release holds Fe, Al, Cu,
+# Mg, Zn, Ni, Ag, Sn, Ti, Pb, Co, In; a user's own samples may be on any other)
+METAL_SYMBOLS = frozenset("""Li Be Na Mg Al K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Rb Sr Y Zr Nb Mo Ru Rh Pd Ag Cd In
+Sn Sb Cs Ba La Ce Nd Hf Ta W Re Os Ir Pt Au Pb Bi""".split())
+
+
+def _metal_symbol(text) -> str:
+    """The element symbol if the text is the symbol of a metal alone ("Fe", "pt"), else ''."""
+    t = str(text or "").strip()
+    sym = t[:1].upper() + t[1:].lower() if 0 < len(t) <= 2 else ""
+    return sym if sym in METAL_SYMBOLS else ""
+
+
+def _rows_word(k: int) -> str:
+    return f"{k} row{'s' if k != 1 else ''}"
+
+
 class Prepared:
     """A table and an assignment, harmonised (prepare): the items, the query rows q and their messages, the value
     ie (percent; NaN where none), the reason a row cannot be added ("" if it can) and the usable row positions.
@@ -1044,7 +1062,7 @@ class Prepared:
                 header_unit = unit
                 self.notes.append(f"concentration: the unit {unit} is taken from the header "
                                   f"{table.columns[self.mapping['conc_value']]!r}")
-        items = []
+        items, symbols = [], {}
         arrays = {t: cols[t].to_numpy(object) for t in ITEM_FIELD if t in cols}
         for i in range(n):
             it = {}
@@ -1055,7 +1073,14 @@ class Prepared:
                 m = predict.NUM_UNIT.match(it["conc"])
                 if not (m and m.group(2)):
                     it["conc_unit"] = header_unit
+            sym = _metal_symbol(it.get("alloy")) if "metal" not in it else ""
+            if sym:                                   # a column "Material" holding Fe, Cu, Pt: the metal, no alloy
+                symbols[sym] = symbols.get(sym, 0) + 1
+                it["metal"] = sym
+                del it["alloy"]
             items.append(it)
+        for sym, k in sorted(symbols.items()):
+            self.notes.append(f"material {sym!r} read as the base metal, no alloy given ({_rows_word(k)})")
         self.items = items
         self.cols = cols
         key = (_release_key(release, release_key),
@@ -1281,8 +1306,11 @@ def _group_messages(prep: Prepared) -> list[dict]:
         for m in prep.msgs[i]:
             if m.startswith("no SMILES") or m.startswith("SMILES not readable"):
                 continue
-            g = groups.setdefault(m, {"text": m, "count": 0, "rows": [],
-                                      "kind": "note" if m.startswith("note:") else "problem"})
+            # "the data hold no rows on …": for a query a warning; for a sample it says the value is new to the data
+            new = m.startswith("the data hold no rows")
+            text = "new to the data, kept as given: " + m if new else m
+            g = groups.setdefault(m, {"text": text, "count": 0, "rows": [],
+                                      "kind": "note" if new or m.startswith("note:") else "problem"})
             g["count"] += 1
             if len(g["rows"]) < 10:
                 g["rows"].append(prep.table.lines[i])

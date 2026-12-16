@@ -139,33 +139,48 @@
   /* ---------------------------------------------------------------- training set (ExCorr 2.0, with your samples) */
   function fitTime(s) { return s >= 90 ? "about " + Math.round(s / 60) + " min" : "about " + s + " s"; }
 
-  function trainingHtml(t) {
-    if (!t) return "";
-    var h = ['<div class="train">'];
-    h.push("<p>Trained on <b>" + esc(t.ready ? t.ready.label : "…") + "</b>." +
-      (t.stale ? ' <span class="warn">A newer training set is being prepared' +
+  var trErr = "";                         // the last refused change of the training settings (shown by the field)
+
+  function trainingHead(t) {             // the ready set, a refit in the background, a refit that failed
+    var h = ["<p>Trained on <b>" + esc(t.ready ? t.ready.label : "…") + "</b>." +
+      (t.stale && !t.error ? ' <span class="warn">A newer training set is being prepared' +
         (t.preparing ? " (" + esc(t.preparing.label) + ")" : "") + " in the background, " + esc(fitTime(t.refit_seconds)) +
-        " on a fast PC; the models above answer until it is ready.</span>" : "") + "</p>");
-    if (!t.fixed) {
-      h.push('<p class="small"><label title="Fit the models on ExCorr 2.0 together with the samples of the page Your ' +
-        'data"><input type="checkbox" id="tr-use"' + (t.use_own ? " checked" : "") + "> use my samples</label> " +
-        '<span class="muted">(' + esc(String(t.own_in_store)) + (t.own_in_store === 1 ? " sample" : " samples") +
-        ' stored, page <a href="own.html">Your data</a>)</span> · each counts <input type="number" id="tr-f" min="' +
-        t.factor_range[0] + '" max="' + t.factor_range[1] + '" step="0.5" value="' + esc(String(t.own_factor)) + '"' +
-        (t.use_own ? "" : " disabled") + ' title="weight of one of your samples relative to one row of ExCorr 2.0 (' +
-        t.factor_range[0] + " to " + t.factor_range[1] + ')"> times a row of ExCorr 2.0 <span class="warn" id="tr-err">' +
-        "</span></p>");
+        " on a fast PC; the models above answer until it is ready.</span>" : "") + "</p>"];
+    if (t.error) {
+      h.push('<p class="small"><span class="warn">' + esc(t.error) + '</span> <a href="#" id="tr-retry">Retry</a></p>');
     }
-    h.push('<p class="small muted">' + esc("Expected error: " + t.calibration + ".") + "</p></div>");
+    if (t.use_own && t.own_skipped && t.own_skipped.length) {
+      h.push('<p class="small muted">' + esc("Not used for training: " + t.own_skipped.map(function (x) {
+        return x.rows + (x.rows === 1 ? " sample" : " samples") + " (" + x.reason + ")";
+      }).join(", ") + ".") + "</p>");
+    }
     return h.join("");
   }
 
+  function trainingCtrl(t) {             // the switch and the weight (not redrawn while the weight has the focus)
+    if (t.fixed) return "";
+    var n = t.own_in_store == null ? "?" : String(t.own_in_store);
+    return '<p class="small"><label title="Fit the models on ExCorr 2.0 together with the samples of the page Your ' +
+      'data"><input type="checkbox" id="tr-use"' + (t.use_own ? " checked" : "") + "> use my samples</label> " +
+      '<span class="muted">(' + esc(n) + (t.own_in_store === 1 ? " sample" : " samples") + " stored" +
+      (t.own_in_store == null ? ", the file cannot be read at the moment" : "") +
+      ', page <a href="own.html">Your data</a>)</span> · each counts <input type="number" id="tr-f" min="' +
+      t.factor_range[0] + '" max="' + t.factor_range[1] + '" step="0.5" value="' + esc(String(t.own_factor)) + '"' +
+      (t.use_own ? "" : " disabled") + ' title="weight of one of your samples relative to one row of ExCorr 2.0 (' +
+      t.factor_range[0] + " to " + t.factor_range[1] + ')"> times a row of ExCorr 2.0 <span class="warn" id="tr-err">' +
+      esc(trErr) + "</span></p>";
+  }
+
   function setTraining(body) {
-    var err = document.getElementById("tr-err");
     EXR.api("predict/training", body).then(function (st) {
+      trErr = "";
+      var f = document.getElementById("tr-f");
+      if (f && document.activeElement === f) f.blur();  // the change is taken: the box is drawn in full again
       status = st; renderPrep(); poll();
     }).catch(function (e) {
-      if (err) err.textContent = e.message;
+      trErr = e.message;
+      var err = document.getElementById("tr-err");
+      if (err) err.textContent = trErr;
       refresh(false);
     });
   }
@@ -177,7 +192,8 @@
       var v = parseFloat(String(f.value).replace(",", ".")), t = status && status.training;
       var lo = t ? t.factor_range[0] : 1, hi = t ? t.factor_range[1] : 50;
       if (!(v >= lo && v <= hi)) {
-        document.getElementById("tr-err").textContent = "Give a number from " + lo + " to " + hi + ".";
+        trErr = "Give a number from " + lo + " to " + hi + ".";
+        document.getElementById("tr-err").textContent = trErr;
         return;
       }
       setTraining({ own_factor: v });
@@ -187,8 +203,10 @@
   function renderPrep() {
     var st = status, box = document.getElementById("prep");
     if (!st) return;
-    var act = document.activeElement;
-    if (act && act.id === "tr-f") return;              // not while the weight is being typed (drawn after it)
+    if (!document.getElementById("tr-ctrl")) {         // the parts of the box (an error message may have replaced it)
+      box.innerHTML = '<div id="prep-mods"></div><div class="train" id="tr-box"><div id="tr-head"></div>' +
+        '<div id="tr-ctrl"></div><div id="tr-foot"></div></div><div id="prep-steps"></div>';
+    }
     var h = ['<h3>Models</h3><div class="mods">'];
     st.models.forEach(function (m) {
       var hint = m.ready ? "ready" : m.cached ? "stored, read in a second" : "fitted on every row once, about " +
@@ -198,7 +216,21 @@
         ' <span class="small muted">(' + esc(m.ready ? "ready" : hint) + ")</span></label>");
     });
     h.push("</div>");
-    h.push(trainingHtml(st.training));
+    document.getElementById("prep-mods").innerHTML = h.join("");
+    var t = st.training, act = document.activeElement;
+    document.getElementById("tr-box").hidden = !t;
+    if (t) {
+      document.getElementById("tr-head").innerHTML = trainingHead(t);
+      if (!(act && act.id === "tr-f")) {                // the weight being typed is left as it is
+        document.getElementById("tr-ctrl").innerHTML = trainingCtrl(t);
+        wireTraining();
+      }
+      document.getElementById("tr-foot").innerHTML = '<p class="small muted">' +
+        esc("Expected error: " + t.calibration + ".") + "</p>";
+      var retry = document.getElementById("tr-retry");
+      if (retry) retry.onclick = function (e) { e.preventDefault(); setTraining({}); };
+    }
+    h = [];
     if (st.steps.length) {
       h.push('<ul class="steps">' + st.steps.map(function (s) {
         var icon = { done: "✓", running: "…", failed: "✗" }[s.state] || "·";
@@ -206,9 +238,9 @@
         if (s.state === "running") {
           var frac = s.expected_s ? Math.min(0.97, (s.seconds || 0) / s.expected_s) : 0;
           line += '<span class="bar"><i style="width:' + Math.round(frac * 100) + '%"></i></span>' +
-            '<span class="muted">' + Math.round(s.seconds || 0) + " s of about " + s.expected_s + " s</span>";
+            '<span class="muted">' + Math.round(s.seconds || 0) + " s of about " + esc(String(s.expected_s)) + " s</span>";
         } else if (s.state === "done" && s.seconds != null) {
-          line += ' <span class="muted">(' + s.seconds + " s)</span>";
+          line += ' <span class="muted">(' + esc(String(s.seconds)) + " s)</span>";
         } else if (s.state === "failed") {
           line += ' <span class="warn">' + esc(s.error) + "</span>";
         }
@@ -220,10 +252,10 @@
     } else if (st.preparing && !(st.training && st.training.stale)) {
       h.push('<p class="small muted">Preparing in the background, once per data build; models and calibration are ' +
         "stored and read in seconds at later starts. You can enter compounds meanwhile.</p>");
-    } else if (!st.calibrated) {
+    } else if (!st.preparing && !st.calibrated) {      // while a refit runs the calibration may simply not be read yet
       h.push('<p class="small warn">The calibration of the expected error is missing.</p>');
     }
-    box.innerHTML = h.join("");
+    document.getElementById("prep-steps").innerHTML = h.join("");
     Array.prototype.forEach.call(box.querySelectorAll("[data-m]"), function (cb) {
       cb.onchange = function () {
         chosen = st.models.map(function (m) { return m.name; }).filter(function (n) {
@@ -236,7 +268,6 @@
     });
     var go = document.getElementById("prep-go");
     if (go) go.onclick = prepare;
-    wireTraining();
   }
 
   /* ---------------------------------------------------------------- query table */
@@ -346,11 +377,12 @@
     optsLoading = true;
     EXR.api("predict/options").then(function (o) {
       optsLoading = false;
-      var was = opts && opts.ready;
+      var was = opts && opts.ready, wasSet = opts ? opts.training_id : null;
       opts = o;
       if (o.elements && o.elements.length) ELEMENTS = o.elements;
       renderLists();
-      if (o.ready && !was) scheduleCheck();         // now the values can be checked against the training rows
+      // now the values can be checked against the training rows (again when the ready training set changed)
+      if (o.ready && (!was || wasSet !== o.training_id)) scheduleCheck();
     }).catch(function () { optsLoading = false; });
   }
 
@@ -360,12 +392,21 @@
   }
 
   function afterStatus() {               // the rows were loaded meanwhile: ask for the lists with their row counts
-    if (opts && opts.ready) return;
+    var tid = status && status.training ? status.training.ready_id : null;
+    if (opts && opts.ready) {              // another training set answers now: its rows count (your samples too)
+      if (tid && (opts.training_id || null) !== tid) loadOptions();
+      return;
+    }
     var done = status && status.steps.some(function (s) { return s.step === "rows" && s.state === "done"; });
     if (done) loadOptions();
   }
 
-  function rowsLabel(n) { return n == null ? "" : n.toLocaleString("en") + (n === 1 ? " row" : " rows"); }
+  function rowsLabel(n, mine) {          // mine: how many of the rows are your samples (training set with them)
+    if (n == null) return "";
+    var s = n.toLocaleString("en") + (n === 1 ? " row" : " rows");
+    if (mine) s += mine === n ? (n === 1 ? ", yours" : ", all yours") : ", " + mine.toLocaleString("en") + " yours";
+    return s;
+  }
 
   function datalist(id, list) {          // list: [[value, label]]
     return '<datalist id="' + id + '">' + list.map(function (o) {
@@ -377,24 +418,27 @@
     var all = {}, out = [];
     ((opts && opts.alloys) || []).forEach(function (a) {
       var k = a.value.toLowerCase();
-      if (!all[k]) { all[k] = { value: a.value, metal: a.metal, rows: 0 }; out.push(all[k]); }
+      if (!all[k]) { all[k] = { value: a.value, metal: a.metal, rows: 0, own: 0 }; out.push(all[k]); }
       all[k].rows += a.rows;
+      all[k].own += a.own || 0;
     });
     return out.sort(function (a, b) { return b.rows - a.rows; });
   }
 
   function renderLists() {
     var o = opts, h = [];
-    h.push(datalist("dl-method", o.methods.map(function (m) { return [m.value, rowsLabel(m.rows)]; })));
+    h.push(datalist("dl-method", o.methods.map(function (m) { return [m.value, rowsLabel(m.rows, m.own)]; })));
     h.push(datalist("dl-unit", o.units.map(function (u) { return [u, ""]; })));
     var seen = {}, media = [];
     o.media_examples.concat(o.media).forEach(function (m) {
       if (seen[m.value.toLowerCase()]) return;
       seen[m.value.toLowerCase()] = true;
-      media.push([m.value, rowsLabel(m.rows)]);
+      media.push([m.value, rowsLabel(m.rows, m.own)]);
     });
     h.push(datalist("dl-medium", media));
-    h.push(datalist("dl-alloy", dataAlloys().map(function (a) { return [a.value, a.metal + " · " + rowsLabel(a.rows)]; })));
+    h.push(datalist("dl-alloy", dataAlloys().map(function (a) {
+      return [a.value, a.metal + " · " + rowsLabel(a.rows, a.own)];
+    })));
     document.getElementById("dls").innerHTML = h.join("");
   }
 
@@ -421,10 +465,11 @@
     own.forEach(function (m) { mine[m.name.toLowerCase()] = true; });
     group("Your alloys", own.map(function (m) { return { value: m.name, metal: m.metal, info: shortComp(m), own: true }; }));
     group("Metals (no alloy given)", ((opts && opts.metals) || []).map(function (m) {
-      return { value: m.value, metal: m.value, info: m.rows == null ? "no alloy given" : "no alloy given · " + rowsLabel(m.rows) };
+      return { value: m.value, metal: m.value, info: m.rows == null ? "no alloy given" : "no alloy given · " +
+        rowsLabel(m.rows, m.own) };
     }));
     group("Alloys of the training rows", dataAlloys().filter(function (a) { return !mine[a.value.toLowerCase()]; })
-      .map(function (a) { return { value: a.value, metal: a.metal, info: rowsLabel(a.rows) }; }));
+      .map(function (a) { return { value: a.value, metal: a.metal, info: rowsLabel(a.rows, a.own) }; }));
     out.push({ action: "new", value: "New alloy…", metal: "", info: "an alloy of your own with its composition" });
     return out;
   }
@@ -691,7 +736,7 @@
     el.innerHTML = '<div class="bh">Medium</div><div class="brow">' +
       '<label>family <select class="mb-fam"><option value="">(choose)</option>' + fams.map(function (f) {
         return '<option value="' + esc(f.value) + '"' + (f.value === fam ? " selected" : "") + ">" + esc(f.value) +
-          (f.rows ? " (" + esc(rowsLabel(f.rows)) + ")" : f.rows === 0 ? " (not in the data)" : "") + "</option>";
+          (f.rows ? " (" + esc(rowsLabel(f.rows, f.own)) + ")" : f.rows === 0 ? " (not in the data)" : "") + "</option>";
       }).join("") + "</select></label>" +
       '<label>strength <input class="mb-x" type="text" inputmode="decimal" size="6" value="' + esc(x) + '"></label>' +
       '<select class="mb-u" aria-label="unit of the strength"></select></div>' +

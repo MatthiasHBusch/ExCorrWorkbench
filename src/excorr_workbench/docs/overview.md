@@ -50,29 +50,50 @@ assignment from the column names and the values, marks what it is unsure of, and
 the rows that cannot be added (no readable structure, no value), the columns that are discarded because they are
 not assigned, values that could not be read, and duplicates. Nothing is added until you click the button.
 
+The row with the column names is found by itself (a title above the table is skipped); if the page took the wrong
+row, set "column names in row" next to the sheet. A unit in a column name decides what the column is: "Inhibitor
+(mM)" is the inhibitor concentration, "Conc. HCl (M)" the strength of the medium. Temperatures in K or °F and times
+in minutes, seconds, days or weeks are converted to °C and hours, and the check lists each conversion; a unit the
+page does not understand makes the assignment a guess (yellow). A number such as "1,000" can mean one or one
+thousand: it is read as the other numbers of its column are written (decimal comma or decimal point), and the check
+names these values and their rows. A table with one value column per method ("IE EIS (%)", "IE WL (%)") is imported
+once per method, with one value column assigned each time.
+
 What is stored, and where: the samples are kept on this computer only, in the folder `own` of the workbench's data
 folder (Windows: `%LOCALAPPDATA%\ExCorrWorkbench\data\own`): `samples.parquet` (one row per sample: the columns
 as given, the same values read the way the prediction reads a query, IE and IP, and the import it came from) and
-`batches.json` (one entry per import). Nothing is sent anywhere. The samples are kept apart from ExCorr 2.0: the
+`batches.json` (one entry per import). Nothing is sent anywhere. If another program holds the file of your samples
+open, the page says so and changes nothing; a file that cannot be read at all is kept as a copy (`*.damaged-*`) in
+that folder, and the page shows a notice until you remove it. The samples are kept apart from ExCorr 2.0: the
 release file is never written, and the samples are not mixed into its rows or its statistics.
 
 The models of the page Predict use your samples (unless you switch off "use my samples" there). Their **training
-set** is then ExCorr 2.0 followed by your samples that have a readable structure and a value (a sample without a
-base metal or medium counts, with those inputs missing); the value is read as IP exactly as in the paper (IE capped
-at 99.99 % from above only, accelerators kept). Each of your samples counts as a number of rows of ExCorr 2.0, its
-**weight**: 3 by default ("slightly up-weighted"), adjustable from 1 to 50 on the page Predict. Your samples also
-count as measured compounds in the uncertainty metrics: a near compound that is yours is marked "your sample" with
-the label of its import instead of a DOI. The **expected error** (the calibration) stays the one of ExCorr 2.0 alone:
-it comes from a cross-validation on ExCorr 2.0 and is not recomputed with your samples.
+set** is then ExCorr 2.0 followed by your samples that have a readable structure and an IE of at most 100 % (a
+sample without a base metal or medium is used; the missing value gets the category "(none)", the same code a query
+without a metal or medium gets; samples left out are counted on the page Predict); the value is read as IP exactly
+as in the paper (IE capped at 99.99 % from above only, accelerators kept). Each of your samples counts as a number of
+rows of ExCorr 2.0, its **weight**: 3 by default ("slightly up-weighted"), adjustable from 1 to 50 on the page
+Predict. Your samples also count as measured compounds in the uncertainty metrics: a near compound that is yours is
+marked "your sample" with the label of its import instead of a DOI. They count as rows in the domain verdict too,
+and each import counts as one paper there: a few samples on a metal and medium can lift a query from "outside" to
+"borderline" or further; the verdict then says how many of the rows are yours. The messages and suggestion lists of
+the page count the rows of the ready training set and say which are yours ("the data hold 3 rows on the base metal
+'Pt', all from your samples"). The **expected error** (the calibration) stays the one of ExCorr 2.0 alone: it comes
+from a cross-validation on ExCorr 2.0 and is not recomputed with your samples.
 
 When you add or remove an import, or change the switch or the weight, the models are fitted again in the background
 (about a minute on a fast PC for the three default models; the page Predict shows the progress). Until they are
 ready, the earlier models answer, and every result names the training set it was made with (also in the saved
-table: training_set, training_own_samples, training_own_factor). The models fitted with your samples are stored in
-the cache folder (`models`, files named after the data build, `-own-` and a short code of the training set); the
-files of the two most recently used training sets per model are kept, older ones removed; the models of ExCorr 2.0
-alone are never removed by this. Without samples of yours (or with the switch off) the models are exactly those of
-ExCorr 2.0. Your samples never enter ExCorr 2.0: its file is only read, and the combined rows exist only in memory.
+table: training_set, training_own_samples, training_own_factor). The new models replace the earlier ones only when
+every model that answered before is fitted again; if a fit fails, or the file of your samples cannot be read (open
+in another program), the earlier models keep answering and the page says what failed, with a link to retry. The
+models fitted with your samples are stored in the cache folder (`models`, files named after the data build, `-own-`
+and a short code of the training set); the files of the two most recently used training sets per model and data
+build are kept, older ones removed; the models of ExCorr 2.0 alone are never removed by this. Without samples of
+yours (or with the switch off) the models are exactly those of ExCorr 2.0. Your samples never enter ExCorr 2.0: its
+file is only read, and the combined rows exist only in memory. Known limit: the Gaussian process chooses its
+settings (length scale and noise) on a subsample of at most 3,000 rows that takes up-weighted rows first, up to half
+of it; with more than about 1,500 of your samples, half of the rows it is tuned on are yours.
 
 Duplicates: two rows count as the same experiment when they agree in the compound (the first block of the
 InChIKey), the base metal, the medium family and its molarity, the inhibitor concentration, the temperature, the
@@ -80,11 +101,13 @@ duration and the method; numbers are compared after rounding to 3 significant fi
 sides counts as equal. With the same IE (within 0.5 percentage points) a row is a duplicate and is skipped unless
 you untick "skip duplicates"; with another IE it is a repeat under the same conditions, a new measurement, and is
 added. Rows are compared inside the file, with your stored samples and with every row of ExCorr 2.0. Adding the same
-file twice adds nothing the second time.
+file twice adds nothing the second time. Known limit: a compound without an InChIKey (some metal complexes written
+with dative bonds) is compared by its SMILES, so a different spelling of the same complex is not found as a
+duplicate.
 
 The authors of ExCorr 2.0 would be glad to receive data for a later release: *Export for sending...* writes all
 your samples as one table, which you can send to them (see the paper or the repository). The workbench sends nothing
-by itself.
+by itself. The export is written to the file you choose, as .csv or .xlsx; other endings are refused.
 
 ## What it is good for
 

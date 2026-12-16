@@ -88,28 +88,42 @@ use it through MCP.
 
 ## Your own data
 
-- Page *Your data*: a table of own measurements (CSV with comma, semicolon or tab, UTF-8 or Windows-1252; .tsv,
-  .txt; Excel .xlsx/.xlsm with a choice of sheet; parquet; at most 50 MB, 20,000 rows, 500 columns) is read through
-  the file dialog and shown with its original column names. The columns of ExCorr 2.0 (structure and value required;
+- Page *Your data*: a table of own measurements (CSV with comma, semicolon or tab, UTF-8 or Windows-1252, UTF-16
+  with or without a byte order mark; .tsv, .txt; Excel .xlsx/.xlsm with a choice of sheet, the first visible one by
+  default; parquet; at most 50 MB, 20,000 rows, 500 columns) is read through the file dialog and shown with its
+  original column names. The row with the column names is found (the first row with two filled cells and a row
+  below it, so a title above the table is skipped) and can be set on the page ("column names in row n"). The columns of ExCorr 2.0 (structure and value required;
   name, CAS, material, medium, concentration, temperature, time, pH, method, DOI, year, locator, other conditions)
   are chips that are dragged onto the columns (or clicked, or moved with the keyboard). The page proposes an
   assignment: green when the header names the column (English and German names, units in brackets such as
-  "Temperatur [°C]", "c (ppm)", "T (K)", "time (min)"; K, °F, minutes and days are converted), yellow for a guess by a
-  similar header or by the values (SMILES, media, DOIs, years, methods, metals), red for columns that are not added.
+  "Temperatur [°C]", "c (ppm)", "T (K)", "time (min)"), yellow for a guess by a similar header or by the values
+  (SMILES, media, DOIs, years, methods, metals) or for a header whose unit is not understood, red for columns that
+  are not added. The unit decides before the words: "Inhibitor (mM)" is the concentration, "Conc. HCl (M)" the
+  medium strength. Temperatures in K, °K or °F and times in min, s, d or weeks (with the usual spellings: "min.",
+  "mins", "minutes", "sec", "days", "w") are converted to °C and hours, and the check lists every conversion. Two or
+  more value columns of one method each ("IE EIS (%)", "IE WL (%)") are not assigned: one row holds one value, so
+  the file is imported once per method. "92,5" is read as 92.5; "1,000" is ambiguous and read as the other values of
+  its column read, and the check says so with the rows.
 - A check after every change, before anything is stored: rows that cannot be added and why, discarded columns,
   values the harmonisation could not use (the messages of `predict.build_queries`, counted), hints (fractions instead
   of percent, Kelvin), and duplicates inside the file, against the stored samples and against ExCorr 2.0 (same
   compound by the first InChIKey block, base metal, medium family and molarity, concentration, temperature, duration
   and method, numbers to 3 significant figures; same IE within 0.5 points: duplicate, skipped by default; another IE:
-  repeat, added). The samples are added only by the button.
+  repeat, added). The samples are added only by the button. Known limit: a structure without an InChIKey (some
+  metal complexes written with dative bonds) is compared by its canonical SMILES and may not be found as a
+  duplicate of its row in ExCorr 2.0.
 - The store: `samples.parquet` and `batches.json` in the folder `own` of the data folder, never next to the release
   file and never mixed into it. A sample holds the columns as given, the harmonised query-frame columns of
-  `predict.build_queries`, IE and IP, and its batch. Batches are listed, shown and removed; all samples are exported
-  as CSV or Excel in ExCorr 2.0 column names (to send them to the authors for a later release, if one wants to).
+  `predict.build_queries`, IE and IP, and its batch. A store file that another program holds is read again a few
+  times and then reported (HTTP 503, nothing changed), never taken for empty; only a file that reads but does not
+  parse is kept as a `*.damaged-*` copy, and the page lists such copies. Batches are listed, shown and removed; all
+  samples are exported to exactly the chosen file, .csv or .xlsx, in ExCorr 2.0 column names (to send them to the
+  authors for a later release, if one wants to).
   API: `/api/own/state`, `/read`, `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export`
   (`own.py`, `routes_own.py`).
 - Training sets (`training.py`): the models of the page Predict are fitted on ExCorr 2.0 followed by the usable own
-  samples (readable structure and a value; a missing base metal or medium stays missing), as the settings say:
+  samples (readable structure and a finite IE of at most 100, others counted in `own_skipped`; a missing base metal
+  or medium becomes the category `(none)`, the code a query without one gets), as the settings say:
   `use_own` (default on) and `own_factor`, the weight of one own sample relative to one row of ExCorr 2.0 (default 3,
   1 to 50; kept in `config.json` under `training`). A training set is described by a small spec
   (`{"use_own", "own_factor"}`; `training.build(release_rows, spec)` gives its frame, row weights and id). Its id is
@@ -118,13 +132,19 @@ use it through MCP.
   bootstrap groups (`paper_group` `own:<batch>`) and weights in a fixed order (labels and the order of imports do not
   count). Models of such a set are fitted with the weights and stored as pickles under the id in the cache folder
   (`models/<build>-own-<hash>__<model>__v….pkl.gz`; no portable file); the files of the two most recently used own
-  sets per model are kept (`predict.prune_own`), the files of the release build never removed. The calibration
+  sets per model and build are kept (`predict.prune_own`), the files of the release build never removed. The calibration
   (expected error by distance) stays the one of ExCorr 2.0 alone. The uncertainty reference is built on the combined
   rows: an own sample counts as a measured compound, shown as "your sample" with its import's label instead of a
-  DOI. After a change of the store or the settings the service refits in the background; the ready models answer
-  until the new ones replace them, and each result (and the saved table) names its training set. API:
-  `/api/predict/status` (part `training`: `use_own`, `own_factor`, `own_in_store`, `own_rows_used`, `ready_id`,
-  `preparing_id`, `stale`, `refit_seconds`), POST `/api/predict/training` `{use_own?, own_factor?}`. Own samples
+  DOI; in the domain verdict each import counts as one paper, and the verdict, the query messages and the input
+  lists say how many rows are the user's. After a change of the store or the settings the service refits in the
+  background; the new set replaces the ready one only when its reference and every model the ready one has are
+  fitted (state and invariants: comment at the top of `prediction.Service`); a failed fit or reference, or a store
+  that cannot be read, keeps the ready set and is reported in `training.error` (retry: POST `/api/predict/training`
+  with an empty body). Each result (and the saved table) names its training set. API: `/api/predict/status` (part
+  `training`: `use_own`, `own_factor`, `own_in_store` (null while the store cannot be read), `own_rows_used`,
+  `own_skipped`, `ready_id`, `preparing_id`, `stale`, `error`, `failed_id`, `refit_seconds`), POST
+  `/api/predict/training` `{use_own?, own_factor?}` (strict JSON types, else 422). Known limit: the GP tunes its
+  hyperparameters on a subsample that takes up-weighted rows first (up to half of at most 3,000 rows). Own samples
   never enter ExCorr 2.0: the release table is only read.
 
 ## Model core (library)
