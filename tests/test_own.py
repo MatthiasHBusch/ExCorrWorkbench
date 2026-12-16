@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from excorr_workbench import files, own, routes_own
+from excorr_workbench.modeling import predict
 from excorr_workbench.server import create_app
 
 H = {"X-ExCorr": "1"}
@@ -655,6 +656,15 @@ def test_a_metal_symbol_in_the_material_column_is_the_base_metal(dataset):
     s = own.samples()
     assert s["BaseMaterial"].tolist()[:2] == ["Pt", "Cu"] and s["Alloy"].tolist()[:2] == ["", ""]
     assert s["Alloy"].tolist()[2] == "brass"
+    # abbreviations are not symbols: "CS" and "cs" (carbon steel) never become caesium, "CR" and "PT" stay alloys;
+    # a metal of the training rows is read in any case, as on the page Predict
+    for text, metal in (("CS", "Cs"), ("cs", "Cs"), ("Cs", "Cs"), ("CR", "Cr"), ("PT", "Pt"), ("Na", "Na"), ("As", "As")):
+        q = own.Prepared(table(["SMILES", "IE", "Material"], [[BTA, "70", text]]), m, dataset.df).q
+        assert q["BaseMaterial"].tolist() != [metal], text
+        assert q["Alloy"].tolist() == [text], text
+    known = sorted(predict.vocabulary(dataset.df)["metals"])[0]
+    q = own.Prepared(table(["SMILES", "IE", "Material"], [[BTA, "70", known.upper()]]), m, dataset.df).q
+    assert q["BaseMaterial"].tolist() == [known] and q["Alloy"].tolist() == [""]
     # an assigned base-metal column wins
     t2 = table(["SMILES", "IE", "Material", "metal"], [[BTA, "70", "Pt", "Fe"]])
     q = own.Prepared(t2, {"isomeric_SMILES": 0, "IE": 1, "Alloy": 2, "BaseMaterial": 3}, dataset.df).q

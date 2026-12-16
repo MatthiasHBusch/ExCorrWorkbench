@@ -998,17 +998,29 @@ def _release_key(release, given=None):
 
 
 
-# element symbols of metals: a material given as one of them alone is the base metal (the release holds Fe, Al, Cu,
-# Mg, Zn, Ni, Ag, Sn, Ti, Pb, Co, In; a user's own samples may be on any other)
-METAL_SYMBOLS = frozenset("""Li Be Na Mg Al K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Rb Sr Y Zr Nb Mo Ru Rh Pd Ag Cd In
-Sn Sb Cs Ba La Ce Nd Hf Ta W Re Os Ir Pt Au Pb Bi""".split())
+# Element symbols of metals a sample can be on: a material given as one of them alone is the base metal (the release
+# holds Fe, Al, Cu, Mg, Zn, Ni, Ag, Sn, Ti, Pb, Co, In; a user's samples may be on another). Alkali and alkaline
+# earth metals other than Li, Be and Mg are left out: "Cs", "Ca", "Na" in a material column are not substrates.
+METAL_SYMBOLS = frozenset("""Li Be Mg Al Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Y Zr Nb Mo Ru Rh Pd Ag Cd In Sn Sb La Ce Nd
+Hf Ta W Re Os Ir Pt Au Pb Bi""".split())
 
 
-def _metal_symbol(text) -> str:
-    """The element symbol if the text is the symbol of a metal alone ("Fe", "pt"), else ''."""
+def _metal_symbol(text, voc=None) -> str:
+    """The base metal if the material is the symbol of a metal alone, else ''. A base metal of the training rows is
+    read in any case ("fe", "CU": as the page Predict reads the field material); another metal only when written as
+    a symbol ("Pt", not "PT") and only if the alloy reader does not know the text as an alloy ("CS" and "cs" are
+    carbon steel, not caesium; "CR" is cold-rolled, not chromium)."""
+    from .modeling import predict
     t = str(text or "").strip()
-    sym = t[:1].upper() + t[1:].lower() if 0 < len(t) <= 2 else ""
-    return sym if sym in METAL_SYMBOLS else ""
+    if not 0 < len(t) <= 2:
+        return ""
+    cap = t[:1].upper() + t[1:].lower()
+    if voc and cap in voc["metals"]:
+        return cap
+    if t not in METAL_SYMBOLS:
+        return ""
+    base = predict._base_of_alloy(t, voc)[0]
+    return t if base in ("", t) else ""
 
 
 def _rows_word(k: int) -> str:
@@ -1063,6 +1075,7 @@ class Prepared:
                 self.notes.append(f"concentration: the unit {unit} is taken from the header "
                                   f"{table.columns[self.mapping['conc_value']]!r}")
         items, symbols = [], {}
+        voc = predict.vocabulary(release) if release is not None else None
         arrays = {t: cols[t].to_numpy(object) for t in ITEM_FIELD if t in cols}
         for i in range(n):
             it = {}
@@ -1073,7 +1086,7 @@ class Prepared:
                 m = predict.NUM_UNIT.match(it["conc"])
                 if not (m and m.group(2)):
                     it["conc_unit"] = header_unit
-            sym = _metal_symbol(it.get("alloy")) if "metal" not in it else ""
+            sym = _metal_symbol(it.get("alloy"), voc) if "metal" not in it else ""
             if sym:                                   # a column "Material" holding Fe, Cu, Pt: the metal, no alloy
                 symbols[sym] = symbols.get(sym, 0) + 1
                 it["metal"] = sym
