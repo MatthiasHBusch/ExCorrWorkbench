@@ -2,25 +2,34 @@
 user's samples to the authors of ExCorr 2.0. Nothing is sent from here: the mail program shows the mail, and the user
 sends it or closes it.
 
-    open_mail(to, name, subject, body, attachment) -> {"method", "attached", "shortened", "message"}
+    open_mail(to, name, subject, body, attachment) -> {"method", "attached", "shortened", "fault", "message"}
 
 The one function the routes call (looked up as mailer.open_mail, so tests and a preview can replace it). It tries,
 each step only if the one before is not available or fails:
     1. Windows: Simple MAPI (mapi32.dll, MAPISendMailW with MAPI_DIALOG | MAPI_LOGON_UI: recipient, subject, body,
-       the attachment) in a short-lived child process of the app's own interpreter (a faulty MAPI provider cannot take
-       the server down; CREATE_NO_WINDOW as files._run). The child first looks for a mail program registered for MAPI
-       (HKCU / HKLM Software\\Clients\\Mail); without one it ends at once ("no provider"). With one it prints
-       "calling" before the blocking MAPISendMailW and "result <code>" after it. The parent waits at most
-       MAPI_START seconds for "calling" and then at most MAPI_SETTLE seconds for a result: a result 0 (sent) or
-       MAPI_USER_ABORT (closed) or no result yet (the mail window is open and the call still blocks) count as opened;
-       any other result, an exit without "calling", or no "calling" in time is a failure, and the next step is tried.
+       the attachment) in a short-lived child process: the app's own interpreter with -I (isolated: no working
+       folder, PYTHONPATH or user site on its path) running CHILD, a script of the standard library only (it does not
+       import the workbench), without a console window (CREATE_NO_WINDOW, as files._run). The arguments go to the
+       child as one line of JSON on its stdin (never on the command line, whose length Windows limits). The
+       protocol, one line each on stdout:
+           child: "no provider"  (no mail program registered for MAPI under HKCU / HKLM Software\\Clients\\Mail,
+                                  or no MAPISendMailW): ends at once
+           child: "ready <name>" (a provider and MAPISendMailW found); then it waits for a line "go" on stdin and
+                                  ends without calling when stdin closes first
+           parent: "go"          only when "ready" came within MAPI_START seconds; otherwise it closes stdin and
+                                  kills the child, so a slow child can never open a mail after the parent gave up
+           child: "calling", then the blocking MAPISendMailW, then "result <code>"
+       After "go" the parent waits at most MAPI_SETTLE seconds: result 0 (sent), MAPI_USER_ABORT (closed) or no result
+       yet (the mail window is open, the call still blocks) count as opened; any other result is a failure.
+       A failure on our side (the child cannot start, the arguments cannot be handed over, the child ends without
+       the protocol) is reported as such in the answer ("fault"), not as a missing mail program.
     2. Other systems with xdg-email on PATH: xdg-email --subject ... --body ... --attach <file> <address>.
     3. Everywhere: a mailto: link (recipient, subject, body; cannot carry a file, so the body starts with a line that
-       asks to attach it, and is shortened to keep the link under MAILTO_MAX characters), opened by the system's
-       default handler (webbrowser.open, as the links of the workbench), and the folder of the file shown in the file
-       manager with the file selected (Windows explorer /select, macOS open -R, else xdg-open on the folder).
-Every call of the operating system goes through _spawn, _open_url and _reveal (module attributes the tests replace).
-With the environment variable EXCORR_WORKBENCH_NO_MAIL set, open_mail opens nothing and says so (for previews).
+       asks to attach it; subject and body are shortened to keep the whole link under MAILTO_MAX characters), opened
+       by the system's default handler (webbrowser.open, as the links of the workbench), and the folder of the file
+       shown in the file manager with the file selected (Windows explorer /select, macOS open -R, else xdg-open).
+Every call of the operating system goes through _spawn, _open_url, _reveal and _which (module attributes the tests
+replace). With the environment variable EXCORR_WORKBENCH_NO_MAIL set, open_mail opens nothing and says so.
 """
 import ctypes
 import json
@@ -33,8 +42,8 @@ import sys
 import threading
 import urllib.parse
 
-MAPI_START = 15.0            # seconds to wait for the child to reach the call (loading a mail program's MAPI DLL)
-MAPI_SETTLE = 3.0            # seconds after "calling" in which an immediate failure would be reported
+MAPI_START = 15.0            # seconds for the child to find the provider (loading a mail program's MAPI DLL)
+MAPI_SETTLE = 3.0            # seconds after "go" in which an immediate failure would be reported
 XDG_WAIT = 15.0
 MAILTO_MAX = 1800            # characters of a mailto: link at most (some mail programs cut longer ones)
 MAPI_LOGON_UI, MAPI_DIALOG, MAPI_TO = 0x1, 0x8, 1
@@ -42,10 +51,17 @@ SUCCESS_SUCCESS, MAPI_USER_ABORT = 0, 1
 
 
 class MailError(RuntimeError):
-    """A step could not open the mail; the message says why."""
+    """A step could not open the mail; the message says why. ours=True: a fault of the workbench, not of the
+    mail program or the system."""
+
+    def __init__(self, message: str, ours: bool = False):
+        super().__init__(message)
+        self.ours = ours
 
 
-# ---- the Simple MAPI structures (mapi.h, Unicode variants); only the child process calls MAPISendMailW
+# ---- the Simple MAPI structures (mapi.h, Unicode variants): one source for this module (the tests check their
+# layout) and for the child process, which alone calls MAPISendMailW
+_STRUCTS = '''
 class MapiRecipDescW(ctypes.Structure):
     _fields_ = [("ulReserved", ctypes.c_ulong), ("ulRecipClass", ctypes.c_ulong), ("lpszName", ctypes.c_wchar_p),
                 ("lpszAddress", ctypes.c_wchar_p), ("ulEIDSize", ctypes.c_ulong), ("lpEntryID", ctypes.c_void_p)]
@@ -53,32 +69,37 @@ class MapiRecipDescW(ctypes.Structure):
 
 class MapiFileDescW(ctypes.Structure):
     _fields_ = [("ulReserved", ctypes.c_ulong), ("flFlags", ctypes.c_ulong), ("nPosition", ctypes.c_ulong),
-                ("lpszPathName", ctypes.c_wchar_p), ("lpszFileName", ctypes.c_wchar_p), ("lpFileType", ctypes.c_void_p)]
+                ("lpszPathName", ctypes.c_wchar_p), ("lpszFileName", ctypes.c_wchar_p),
+                ("lpFileType", ctypes.c_void_p)]
 
 
 class MapiMessageW(ctypes.Structure):
-    _fields_ = [("ulReserved", ctypes.c_ulong), ("lpszSubject", ctypes.c_wchar_p), ("lpszNoteText", ctypes.c_wchar_p),
-                ("lpszMessageType", ctypes.c_wchar_p), ("lpszDateReceived", ctypes.c_wchar_p),
-                ("lpszConversationID", ctypes.c_wchar_p), ("flFlags", ctypes.c_ulong),
-                ("lpOriginator", ctypes.POINTER(MapiRecipDescW)), ("nRecipCount", ctypes.c_ulong),
-                ("lpRecips", ctypes.POINTER(MapiRecipDescW)), ("nFileCount", ctypes.c_ulong),
-                ("lpFiles", ctypes.POINTER(MapiFileDescW))]
+    _fields_ = [("ulReserved", ctypes.c_ulong), ("lpszSubject", ctypes.c_wchar_p),
+                ("lpszNoteText", ctypes.c_wchar_p), ("lpszMessageType", ctypes.c_wchar_p),
+                ("lpszDateReceived", ctypes.c_wchar_p), ("lpszConversationID", ctypes.c_wchar_p),
+                ("flFlags", ctypes.c_ulong), ("lpOriginator", ctypes.POINTER(MapiRecipDescW)),
+                ("nRecipCount", ctypes.c_ulong), ("lpRecips", ctypes.POINTER(MapiRecipDescW)),
+                ("nFileCount", ctypes.c_ulong), ("lpFiles", ctypes.POINTER(MapiFileDescW))]
 
 
-def mapi_message(to: str, name: str, subject: str, body: str, attachment: str):
+def mapi_message(to, name, subject, body, attachment):
     """(message, keep): the MapiMessageW of the mail; keep holds the parts it points to."""
-    recip = MapiRecipDescW(0, MAPI_TO, name or to, "SMTP:" + to, 0, None)
-    f = MapiFileDescW(0, 0, 0xFFFFFFFF, str(attachment), pathlib.Path(attachment).name, None)
+    recip = MapiRecipDescW(0, 1, name or to, "SMTP:" + to, 0, None)
+    f = MapiFileDescW(0, 0, 0xFFFFFFFF, str(attachment), str(attachment).replace("/", "\\\\").split("\\\\")[-1],
+                      None)
     msg = MapiMessageW(0, subject, body, None, None, None, 0, None, 1, ctypes.pointer(recip), 1, ctypes.pointer(f))
     return msg, (recip, f)
+'''
+exec(_STRUCTS)               # noqa: S102 - MapiRecipDescW, MapiFileDescW, MapiMessageW, mapi_message here
 
+# the child process (run with -I -c CHILD); standard library only
+CHILD = "import ctypes, json, sys\n" + _STRUCTS + '''
 
-def _provider() -> str:
-    """The mail program registered for Simple MAPI ("" if none)."""
+def provider():
     import winreg
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         try:
-            with winreg.OpenKey(root, r"Software\Clients\Mail") as k:
+            with winreg.OpenKey(root, r"Software\\Clients\\Mail") as k:
                 v = winreg.QueryValueEx(k, "")[0]
                 if v:
                     return str(v)
@@ -87,29 +108,30 @@ def _provider() -> str:
     return ""
 
 
-def _mapi_main() -> None:                                  # pragma: no cover - runs only in the child, on Windows
-    """The child process: arguments as JSON in argv[1]; prints "no provider", "calling", "result <code>"."""
-    a = json.loads(sys.argv[1])
+def main():
+    a = json.loads(sys.stdin.readline())
     try:
-        prov = _provider()
-    except Exception as e:                                  # noqa: BLE001
-        print(f"no provider ({type(e).__name__})", flush=True)
-        sys.exit(3)
-    if not prov:
+        prov = provider()
+        send = ctypes.WinDLL("mapi32.dll").MAPISendMailW if prov else None
+    except (OSError, AttributeError):
+        prov, send = "", None
+    if not prov or send is None:
         print("no provider", flush=True)
-        sys.exit(3)
-    try:
-        send = ctypes.WinDLL("mapi32.dll").MAPISendMailW
-    except (OSError, AttributeError) as e:
-        print(f"no provider (mapi32: {e})", flush=True)
         sys.exit(3)
     send.restype = ctypes.c_ulong
     send.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(MapiMessageW), ctypes.c_ulong, ctypes.c_ulong]
     msg, keep = mapi_message(a["to"], a["name"], a["subject"], a["body"], a["attachment"])
-    print(f"calling {prov}", flush=True)
-    rc = send(0, 0, ctypes.byref(msg), MAPI_DIALOG | MAPI_LOGON_UI, 0)
-    print(f"result {rc}", flush=True)
-    sys.exit(0 if rc in (SUCCESS_SUCCESS, MAPI_USER_ABORT) else 4)
+    print("ready " + json.dumps(prov), flush=True)
+    if sys.stdin.readline().strip() != "go":
+        sys.exit(5)
+    print("calling", flush=True)
+    rc = send(0, 0, ctypes.byref(msg), 0x9, 0)
+    print("result %d" % rc, flush=True)
+    sys.exit(0 if rc in (0, 1) else 4)
+
+
+main()
+'''
 
 
 # ---- the calls of the operating system (replaced in the tests)
@@ -118,8 +140,8 @@ def _platform() -> str:
 
 
 def _spawn(args: list[str]):
-    """A child process with its output in a pipe, without a console window."""
-    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    """A child process with pipes for stdin and stdout, without a console window."""
+    return subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             text=True, encoding="utf-8", errors="replace",
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -145,12 +167,14 @@ def _which(name: str):
 
 
 # ---- the steps
-def mapi_args(to, name, subject, body, attachment) -> list[str]:
-    """The command of the MAPI child: this interpreter, the package's folder on the path, mailer._mapi_main."""
-    root = str(pathlib.Path(__file__).resolve().parents[1])
-    code = f"import sys; sys.path.insert(0, {root!r}); from excorr_workbench.mailer import _mapi_main; _mapi_main()"
-    return [sys.executable, "-c", code, json.dumps({"to": to, "name": name, "subject": subject, "body": body,
-                                                     "attachment": str(attachment)})]
+def mapi_args() -> list[str]:
+    """The command of the MAPI child: this interpreter, isolated (-I), running CHILD; the mail comes on stdin."""
+    return [sys.executable, "-I", "-c", CHILD]
+
+
+def mapi_input(to, name, subject, body, attachment) -> str:
+    """The line of JSON the child reads from stdin (ASCII only: the pipe's encoding does not matter)."""
+    return json.dumps({"to": to, "name": name, "subject": subject, "body": body, "attachment": str(attachment)}) + "\n"
 
 
 def _lines(proc):
@@ -173,29 +197,58 @@ def _lines(proc):
     return q
 
 
+def _stop(proc) -> None:
+    """Close the child's stdin (it then ends without calling) and kill it."""
+    for f in (lambda: proc.stdin.close(), proc.kill):
+        try:
+            f()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def _send_line(proc, text: str) -> None:
+    try:
+        proc.stdin.write(text)
+        proc.stdin.flush()
+    except (OSError, ValueError) as e:
+        _stop(proc)
+        raise MailError(f"the MAPI helper of the workbench did not take the mail ({type(e).__name__})",
+                        ours=True) from None
+
+
 def _mapi(to, name, subject, body, attachment) -> None:
     if _platform() != "win32":
         raise MailError("Simple MAPI exists on Windows only")
     try:
-        proc = _spawn(mapi_args(to, name, subject, body, attachment))
+        proc = _spawn(mapi_args())
     except OSError as e:
-        raise MailError(f"the MAPI helper could not start ({e})") from None
+        raise MailError(f"the MAPI helper of the workbench could not start ({e})", ours=True) from None
     q = _lines(proc)
-    called = False
+    _send_line(proc, mapi_input(to, name, subject, body, attachment))
+    ready = False
     wait = MAPI_START
     while True:
         try:
             line = q.get(timeout=wait)
         except queue.Empty:
-            if called:
+            if ready:
                 return                                # the call blocks: the mail window is open
+            _stop(proc)                               # it can never call now: no "go" will come
             raise MailError("no mail program answered through MAPI in time")
         if line is None:
-            raise MailError("no mail program for MAPI" if not called else "MAPI ended without a result")
+            _stop(proc)
+            if ready:
+                raise MailError("the MAPI helper ended without a result", ours=True)
+            raise MailError("the MAPI helper of the workbench ended without an answer", ours=True)
         if line.startswith("no provider"):
             raise MailError("no mail program is registered for MAPI")
-        if line.startswith("calling"):
-            called, wait = True, MAPI_SETTLE
+        if line.startswith("ready") and not ready:
+            _send_line(proc, "go\n")
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+            ready, wait = True, MAPI_SETTLE
         elif line.startswith("result"):
             try:
                 rc = int(line.split()[1])
@@ -203,7 +256,7 @@ def _mapi(to, name, subject, body, attachment) -> None:
                 rc = -1
             if rc in (SUCCESS_SUCCESS, MAPI_USER_ABORT):
                 return
-            raise MailError(f"MAPI answered with code {rc}")
+            raise MailError(f"the mail program answered through MAPI with code {rc}")
 
 
 def xdg_args(to, subject, body, attachment) -> list[str]:
@@ -215,6 +268,10 @@ def _xdg(to, subject, body, attachment) -> None:
         raise MailError("xdg-email is not available")
     try:
         proc = _spawn(xdg_args(to, subject, body, attachment))
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError, AttributeError):
+            pass
         rc = proc.wait(timeout=XDG_WAIT)
     except subprocess.TimeoutExpired:
         return                                        # still running: the mail program is starting
@@ -227,34 +284,51 @@ def _xdg(to, subject, body, attachment) -> None:
 SHORTENED = "\n[The text was shortened: it was too long for this way of opening the mail.]"
 
 
-def mailto_url(to: str, subject: str, body: str, limit: int = MAILTO_MAX) -> tuple[str, bool]:
-    """(mailto: link, shortened): every part quoted with urllib.parse.quote (blanks as %20, line ends as %0D%0A);
-    the body cut at a line end or word where needed to keep the link under `limit` characters."""
-    def build(b):
-        b = b.replace("\r\n", "\n").replace("\n", "\r\n")
-        return (f"mailto:{urllib.parse.quote(to, safe='@')}?subject={urllib.parse.quote(subject, safe='')}"
-                f"&body={urllib.parse.quote(b, safe='')}")
-    url = build(body)
-    if len(url) < limit:
-        return url, False
-    lo, hi = 0, len(body)
-    while lo < hi:                                    # the longest start of the body that fits with the note
+def _q(text: str) -> str:
+    return urllib.parse.quote(text, safe="")
+
+
+def _fit(text: str, budget: int, tail: str = "") -> str:
+    """The longest start of text (whole characters, so never part of a percent escape) whose quoted form with tail
+    fits in budget characters; cut at a line end or a blank where that keeps at least half."""
+    if len(_q(text + tail)) <= budget:
+        return text + tail
+    lo, hi = 0, len(text)
+    while lo < hi:
         mid = (lo + hi + 1) // 2
-        if len(build(body[:mid] + SHORTENED)) < limit:
+        if len(_q(text[:mid] + tail)) <= budget:
             lo = mid
         else:
             hi = mid - 1
-    cut = body[:lo]
+    cut = text[:lo]
     for sep in ("\n", " "):
         k = cut.rfind(sep)
         if k > lo // 2:
             cut = cut[:k]
             break
-    return build(cut.rstrip() + SHORTENED), True
+    return cut.rstrip() + tail if len(_q(cut.rstrip() + tail)) <= budget else ""
+
+
+def mailto_url(to: str, subject: str, body: str, limit: int = MAILTO_MAX) -> tuple[str, bool]:
+    """(mailto: link, shortened): every part quoted with urllib.parse.quote (blanks as %20, line ends as %0D%0A);
+    the whole link stays under `limit` characters: the subject is cut to at most half of the room, then the body
+    (whole characters only, with a note that it was shortened)."""
+    body = body.replace("\r\n", "\n").replace("\n", "\r\n")
+    head = f"mailto:{urllib.parse.quote(to, safe='@')}?subject="
+    url = head + _q(subject) + "&body=" + _q(body)
+    if len(url) < limit:
+        return url, False
+    room = limit - 1 - len(head) - len("&body=")
+    subj = subject if len(_q(subject)) <= room // 2 else _fit(subject, room // 2, "…")
+    note = SHORTENED.replace("\n", "\r\n")
+    rest = room - len(_q(subj))
+    b = body if len(_q(body)) <= rest else _fit(body, rest, note)
+    url = head + _q(subj) + "&body=" + _q(b)
+    return url, True
 
 
 def _mailto(to, subject, body, attachment) -> bool:
-    """Opens the mailto: link and shows the file; returns whether the body was shortened."""
+    """Opens the mailto: link and shows the file; returns whether the text was shortened."""
     att = pathlib.Path(attachment)
     first = f"Please attach the file {att.name} from the folder that has just been opened.\n\n"
     url, short = mailto_url(to, subject, first + body)
@@ -275,31 +349,34 @@ def open_mail(to: str, name: str, subject: str, body: str, attachment) -> dict:
     """Opens the mail in the user's mail program (see the module docstring). MailError when no way worked."""
     att = pathlib.Path(attachment)
     if os.environ.get("EXCORR_WORKBENCH_NO_MAIL"):
-        return {"method": "none", "attached": False, "shortened": False, "tried": [],
+        return {"method": "none", "attached": False, "shortened": False, "tried": [], "fault": "",
                 "message": "Opening a mail is switched off here (EXCORR_WORKBENCH_NO_MAIL); nothing was opened."}
-    tried = []
+    tried, fault = [], ""
+    shown = (f"Your mail program shows the mail with the file {att.name} attached: check it and send it there (or "
+             "close it).")
     try:
         _mapi(to, name, subject, body, att)
-        return {"method": "mapi", "attached": True, "shortened": False, "tried": tried,
-                "message": f"Your mail program shows the mail with the file {att.name} attached: check it and send "
-                           "it there (or close it)."}
+        return {"method": "mapi", "attached": True, "shortened": False, "tried": tried, "fault": "", "message": shown}
     except MailError as e:
         tried.append(f"MAPI: {e}")
+        if e.ours:
+            fault = f"The workbench could not hand the mail to your mail program through MAPI: {e}."
     try:
         _xdg(to, subject, body, att)
-        return {"method": "xdg-email", "attached": True, "shortened": False, "tried": tried,
-                "message": f"Your mail program shows the mail with the file {att.name} attached: check it and send "
-                           "it there (or close it)."}
+        return {"method": "xdg-email", "attached": True, "shortened": False, "tried": tried, "fault": fault,
+                "message": shown}
     except MailError as e:
         tried.append(f"xdg-email: {e}")
     try:
         short = _mailto(to, subject, body, att)
     except MailError as e:
         tried.append(f"mailto: {e}")
-        raise MailError("No mail program could be opened (" + "; ".join(tried) + "). Write the mail yourself and "
-                        f"attach the file {att.name} from the folder {att.parent}.") from None
-    return {"method": "mailto", "attached": False, "shortened": short, "tried": tried,
-            "message": f"Your mail program was opened without the attachment: drag the file {att.name} from the "
+        raise MailError(((fault + " ") if fault else "") + "No mail program could be opened (" + "; ".join(tried) +
+                        f"). Write the mail yourself and attach the file {att.name} from the folder {att.parent}.",
+                        ours=bool(fault)) from None
+    return {"method": "mailto", "attached": False, "shortened": short, "tried": tried, "fault": fault,
+            "message": ((fault + " ") if fault else "") +
+                       f"Your mail program was opened without the attachment: drag the file {att.name} from the "
                        "folder that was opened into the mail." +
                        (" The text of the mail was shortened for this way of opening it; add the rest there." if short
                         else "")}

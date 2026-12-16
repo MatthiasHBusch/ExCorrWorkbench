@@ -79,6 +79,7 @@ class TransferQ(BaseModel):
 class ExportQ(BaseModel):
     path: str
     ids: list[str] | None = None
+    what: str = "results"            # or "evaluation" (campaigns.export_evaluation)
 
 
 class CheckQ(BaseModel):
@@ -320,6 +321,11 @@ def export(cid: str, q: ExportQ):
     _chosen(q.path)
     try:
         with _answer():
+            if q.what == "evaluation":
+                files_ = campaigns.export_evaluation(cid, q.path)
+                return {"path": str(files_[0]), "files": [str(f) for f in files_]}
+            if q.what != "results":
+                raise CampaignError("what must be results or evaluation.")
             return {"path": str(campaigns.export(cid, q.path, q.ids))}
     except OSError as e:
         raise HTTPException(400, f"The file cannot be written: {e}") from None
@@ -332,14 +338,15 @@ def _map_data(request: Request, ds: Dataset = Depends(dataset)):
 
 
 @router.get("/{cid}/map")
-def campaign_map(cid: str, layout: str = "umap", md=Depends(_map_data)):
-    """The campaign's map (campaigns.map_layers); while the layout of the build is computed: the map's status with
-    ready false (the page asks again)."""
+def campaign_map(cid: str, layout: str = "umap", have: str | None = None, md=Depends(_map_data)):
+    """The campaign's map (campaigns.map_layers; `have`: the static_version the page holds, then background and pool
+    are not sent again); while the layout of the build is computed: the map's status with ready false (the page asks
+    again)."""
     if layout not in ("umap", "pca"):
         raise HTTPException(400, "layout must be umap or pca.")
     if md.layout is None:
         return {"ready": False, "status": md.status()}
     with _answer():
-        out = campaigns.map_layers(cid, md.layout, getattr(md, "placed", None), layout)
+        out = campaigns.map_layers(cid, md.layout, getattr(md, "placed", None), layout, have=have)
     out["ready"] = True
     return JSONResponse(out)

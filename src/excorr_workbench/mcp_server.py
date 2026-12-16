@@ -1,5 +1,7 @@
 """MCP server of the ExCorr Workbench: an agent (Claude Desktop) reads the data, searches structures, compares values
-inside papers and reads the documentation. Read only in this version; stdio transport.
+inside papers and reads the documentation; with the web app running, it also acts in the app beside the user (see
+what the user sees, steer the open page, add samples, lead a campaign; agent_tools.py), as far as the agent level the
+user set in the page header allows (agent.py). stdio transport.
 
     excorr-workbench-mcp [--data excorr_v2_0.parquet]
     python -m excorr_workbench.mcp_server [--data ...]
@@ -32,7 +34,7 @@ import pandas as pd
 from pydantic import Field
 from rdkit import Chem
 
-from . import __version__, chem, config, evidence, helpdocs, search
+from . import __version__, agent_tools, chem, config, evidence, helpdocs, search
 from .data import FACETS, FILTER_KEYS, SORT_KEYS, STRUCT, Dataset, DataError, py
 
 log = logging.getLogger("excorr_workbench.mcp")
@@ -84,9 +86,13 @@ comparing values of different papers. get_workspace_state, list_docs and read_do
 Give the DOI and locator with every value you quote. The values were read from the papers by language models; a
 check by hand of a random sample found no wrong value but cannot exclude rare errors: say so when a conclusion
 rests on few values, and point the user to the paper.
-These tools only read the data. Predictions for new compounds, with their uncertainty metrics (distance to the
-measured compounds and conditions, near compounds, model spread, the cross-validated error at that distance), are on
-the page Predict of the web app; this version has no agent tool for them and no planning of experiments in batches."""
+The tools above only read the data file. While the web app of the workbench runs, further tools act in it beside the
+user: pages (what the user sees), open_page, set_view and show_note (steer the open page), own_* (the user's own
+samples), models_status, predict and prepare_models (the models of the page Predict, with their uncertainty metrics),
+campaign_* and job_* (active-learning campaigns), and guide (the steps of a campaign, to lead the user through it).
+The user sets in the page header what an agent may do: off, look, steer, edit or run. Each of these tools names the
+level it needs; a refused call changes nothing and says so: then ask the user, never work around it. Enter a measured
+result only with the value the user told you; a prediction is never a measurement."""
 
 
 class NoData(Exception):
@@ -166,6 +172,20 @@ class Workbench:
         self._failed = None                            # (path, mtime, message) of the last file that failed
         self._lock = threading.RLock()
         self._overview = {}
+        # agent (stage 4): the way to the running web app for the tools of agent_tools.py (tests put a client here)
+        self.app = agent_tools.HttpApp(self.app_url)
+
+    def app_url(self) -> str:
+        """The address of the running web app: the one given; with the default address, the port of the note of a
+        running workbench (launcher.read_note) when that answers and the default does not."""
+        if self.web_url != WEB_URL.rstrip("/"):
+            return self.web_url
+        from . import launcher
+        port = launcher.read_note().get("port")
+        if isinstance(port, int) and f"http://127.0.0.1:{port}" != self.web_url \
+                and not probe_web(self.web_url, 0.3)["running"] and probe_web(f"http://127.0.0.1:{port}", 0.3)["running"]:
+            return f"http://127.0.0.1:{port}"
+        return self.web_url
 
     def _path(self) -> tuple[pathlib.Path | None, str | None]:
         """The same lookup as the web app (config.data_source), so both use the same file."""
@@ -274,6 +294,7 @@ class Tools:
 
     def __init__(self, wb: Workbench):
         self.wb = wb
+        self.app = agent_tools.AppTools(_WbApp(wb))          # agent (stage 4): the tools in the running app
 
     # ------------------------------------------------------------------ answers within the cap
     @staticmethod
@@ -393,7 +414,7 @@ class Tools:
                 "grouping; the printed strings (Alloy, AggressiveComponent, conc_value with conc_unit) decide.",
                 "Models predict weakly for new compounds (paper: R2 inside cells 0.16 [0.00, 0.28], 57 % of pairs "
                 "in the right order for new papers and new compounds); predictions with their uncertainty are on the "
-                "page Predict of the web app, not an agent tool in this version."],
+                "page Predict of the web app and, while it runs, the tool predict."],
             "more": "read_docs('data') explains columns, flags and conventions; read_docs('limits') the limits.",
         }
         self.wb._overview[ds.sha256] = out
@@ -644,22 +665,34 @@ class Tools:
 
     # ------------------------------------------------------------------ state and docs
     def get_workspace_state(self) -> dict:
-        web = probe_web(self.wb.web_url)
+        web = probe_web(self.wb.app_url())
         data = self.wb.data_state()
         if web["running"] and data.get("loaded"):
             web["same_data"] = web.get("data_sha256") == data["sha256"]
+        running = web["running"]
+        level = self.app.level() if running else None
         return {
             "app": "ExCorr Workbench", "version": __version__,
-            "offers": "in the web app: data view, chemical space map, predictions; the agent tools read the data, "
-                      "search structures, compare inside papers and read the docs",
+            "offers": "in the web app: data view, chemical space map, predictions, your own samples, active-learning "
+                      "campaigns; the data tools read the data file, search structures, compare inside papers and read "
+                      "the docs; the app tools act in the running web app as far as the agent level allows",
             "data": data,
             "web_app": web,
+            # agent (stage 4): the level the user set in the page header (off: nothing of the running app)
+            "agent": level or {"level": None, "note": "the web app is not running: the app tools need it"},
             "models": "in the web app (page Predict): compact LightGBM, LightGBM on fingerprints, random forest, "
                       "measured analogues, Gaussian process, fitted on every row of the build and stored; each "
-                      "prediction with its uncertainty metrics. Not an agent tool in this version",
-            "campaigns": "not in this version: no active-learning campaigns (batch proposals for experiments)",
+                      "prediction with its uncertainty metrics. "
+                      + ("The tools models_status, predict and prepare_models reach them." if running else
+                         "The tools models_status, predict and prepare_models reach them while the web app runs."),
+            "campaigns": ("active-learning campaigns on the page Active learning; the campaign_* tools and guide "
+                          "lead through them, as far as the agent level allows" if running else
+                          "the web app is not running, so its active-learning campaigns are out of reach (not in "
+                          "this version without the web app); start it to use the campaign_* tools"),
+            "agent_level": (level or {}).get("level"),
             "tools_now": ["dataset_overview", "search_compounds", "get_compound", "query_measurements",
-                          "compare_in_cells", "get_workspace_state", "list_docs", "read_docs"],
+                          "compare_in_cells", "get_workspace_state", "list_docs", "read_docs", "guide"]
+                         + ([n for n in agent_tools.LEVEL_OF if n != "guide"] if running else []),
             "settings_folder": str(config.config_dir()), "cache_folder": str(config.cache_dir()),
         }
 
@@ -678,6 +711,16 @@ class Tools:
             end = offset + len(part)
             part += f"\n\n[characters {offset}-{end} of {len(text)}; read_docs('{topic}', offset={end}) continues]"
         return part
+
+
+class _WbApp:
+    """The way to the app of a Workbench, looked up at each call (a test replaces wb.app)."""
+
+    def __init__(self, wb: Workbench):
+        self.wb = wb
+
+    def call(self, *a, **kw):
+        return self.wb.app.call(*a, **kw)
 
 
 # ---------------------------------------------------------------------- MCP
@@ -814,7 +857,8 @@ def build_server(wb: Workbench):
         """The state of the workbench: the data file (path, where the setting came from, build, rows) or why none is
         loaded and how to set it, the version, whether the web app answers on http://127.0.0.1:8750 (short timeout)
         and with the same data, what the web app offers (data view, map, predictions with uncertainty metrics on the
-        page Predict), and what this version does not offer: predictions as an agent tool, active-learning campaigns."""
+        page Predict, your own samples, active-learning campaigns), the agent level the user set in the page header
+        (off, look, steer, edit, run; off: nothing of the running app) and the tools that work now."""
         return run(tools.get_workspace_state)
 
     @tool
@@ -854,6 +898,14 @@ def build_server(wb: Workbench):
         """Suggest what the user can do next, from the state of the workbench and its documentation."""
         return [UserMessage(next_step_text(tools, goal))]
 
+    # agent (stage 4): the tools in the running web app, and a prompt that leads through a campaign
+    agent_tools.register(srv, tools.app, ToolAnnotations, render)
+
+    @srv.prompt(title="Lead me through an active-learning campaign")
+    def campaign_walkthrough(goal: str = "") -> list:
+        """Lead the user step by step through a campaign of the page Active learning, with the app tools."""
+        return [UserMessage(campaign_walkthrough_text(tools, goal))]
+
     return srv
 
 
@@ -874,10 +926,26 @@ def next_step_text(tools: Tools, goal: str = "") -> str:
     return f"{head}\n\n{body}\n\n{tail}"
 
 
+def campaign_walkthrough_text(tools: Tools, goal: str = "") -> str:
+    """The text of the prompt campaign_walkthrough: the guide's steps, the level the user set, what to do."""
+    g = agent_tools.GUIDES["campaign"]
+    st = tools.get_workspace_state()
+    return ("You lead a chemist through an active-learning campaign of the ExCorr Workbench, one step at a time.\n\n"
+            f"The user's goal: {goal.strip()[:500] or 'not stated; ask for it'}.\n\n"
+            f"The web app runs: {st['web_app']['running']}; the agent level the user set: "
+            f"{st.get('agent_level') or 'unknown (the web app is not running)'}.\n\n"
+            f"{g['title']}:\n" + "\n".join(g["steps"]) + "\n\n" + "\n".join(g["notes"]) + "\n\n"
+            "Before each step say what it does and which level it needs; do one step, report what the tool answered, "
+            "and ask before the next. If a step is refused, tell the user which level it needs and that only they can "
+            "change it in the page header. Show the user each result in the page (open_page, set_view) when the level "
+            "allows.")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="excorr-workbench-mcp",
                                  description="MCP server (stdio) of the ExCorr Workbench for Claude Desktop and other "
-                                             "agents. Read only.")
+                                             "agents; the app tools act in the running web app as far as the "
+                                             "agent level allows.")
     ap.add_argument("--data", help="the release table excorr_v2_0.parquet (else EXCORR2_DATA, else the file chosen "
                                    "in the web app if it still exists, else the release downloaded into the data "
                                    "folder)")

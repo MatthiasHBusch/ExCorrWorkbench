@@ -50,3 +50,9 @@ table.al tr.hl td { background: var(--sel); }
           border-radius: 4px; padding: 4px 7px; font-size: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
           max-width: 320px; z-index: 5; }
 .seg button { padding: 1px 8px; font-size: 12px; }
+/* the evaluation table is wide: it scrolls inside its panel, and the names of the best compounds stay on one line */
+.evwrap { overflow-x: auto; }
+.evtab th { white-space: normal; vertical-align: bottom; }
+.evtab td { white-space: nowrap; }
+.evbest { display: inline-block; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  vertical-align: bottom; }

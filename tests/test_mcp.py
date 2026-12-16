@@ -380,9 +380,22 @@ def test_protocol_in_memory(ds, config_dir):
     async def session():
         async with Client(server, mode="legacy") as c:     # the initialize handshake, as Claude Desktop does it
             tools = {t.name: t for t in (await c.list_tools()).tools}
-            assert set(tools) == {"dataset_overview", "search_compounds", "get_compound", "query_measurements",
-                                  "compare_in_cells", "get_workspace_state", "list_docs", "read_docs"}
-            assert all(t.annotations.read_only_hint for t in tools.values())
+            data_tools = {"dataset_overview", "search_compounds", "get_compound", "query_measurements",
+                          "compare_in_cells", "get_workspace_state", "list_docs", "read_docs"}
+            # stage 4: the tools in the running web app (agent_tools.py; test_agent.py tests them), each with the
+            # level it needs in its description; read-only exactly those of the level look (and the guide)
+            app_tools = {"pages", "open_page", "set_view", "show_note", "own_preview", "own_check", "own_add",
+                         "own_imports", "own_rows", "own_remove", "models_status", "set_training", "predict",
+                         "prepare_models", "campaign_list", "campaign_create", "campaign_get", "campaign_pool",
+                         "campaign_settings", "campaign_propose", "job_status", "job_cancel", "campaign_result",
+                         "campaign_not_measured", "campaign_transfer", "uncertainty_check", "campaign_delete", "guide"}
+            assert set(tools) == data_tools | app_tools
+            assert all(tools[t].annotations.read_only_hint for t in data_tools)
+            from excorr_workbench import agent_tools
+            for name in app_tools:
+                level = agent_tools.LEVEL_OF[name]
+                assert tools[name].annotations.read_only_hint == (level in ("look", "any")), name
+                assert (f"Level {level}" in tools[name].description or level == "any"), name
             assert "locator" in tools["get_compound"].description
             assert "filters" in tools["query_measurements"].input_schema["properties"]
 

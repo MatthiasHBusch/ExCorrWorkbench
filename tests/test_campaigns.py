@@ -251,7 +251,7 @@ def test_strategies_through_rank(data, stub):
             ("exploitation", "inhibitor"): [NEW2, "CCO", NEW1, NEW3],
             ("exploitation", "accelerator"): [NEW3, NEW1, "CCO", NEW2]}
     for (strategy, goal), order in want.items():
-        cid = new(data, settings={"model": "stub", "strategy": strategy, "batch_size": 4})
+        cid = new(data, settings={"model": "stub", "strategy": strategy, "batch_size": 4, "similarity": 1})
         campaigns.update(cid, goal=goal)
         r = campaigns.rank(cid, data)
         assert [p["smiles"] for p in r["proposals"]] == order, (strategy, goal)
@@ -457,7 +457,8 @@ def test_the_uncertainty_check_with_the_gp(data):
     res = campaigns.run_check(data, {"facets": {"BaseMaterial": ["Cu"]}}, "gp", k=3, B=50)
     assert res["rows"] == 120 and res["papers"] == 10 and res["folds"] == 3
     assert res["uncertainty"].startswith("latent SD") and 0 <= res["coverage90"] <= 1
-    assert len(res["sentences"]) == 2
+    assert len(res["sentences"]) == 3 and 0 <= res["structure_in_training"] <= res["rows"]
+    assert res["spearman"]["lo"] is not None                                  # 10 papers: an interval is given
 
 
 # =============================================================================================== jobs

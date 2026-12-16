@@ -1728,7 +1728,8 @@ def export(path) -> pathlib.Path:
 
 def _export_frame(df: pd.DataFrame, anonymous: bool = False) -> pd.DataFrame:
     """The samples in ExCorr 2.0 column names (EXPORT) with each import's label and file name (only the name, never
-    its folder; both empty when anonymous), text cells guarded against spreadsheet formulas."""
+    its folder), text cells guarded against spreadsheet formulas. anonymous: the columns ANONYMOUS_EMPTY (label,
+    file name and the messages of the import, which quote cells of the file) are empty."""
     from .prediction import _no_formula
     out = df[EXPORT].copy().reset_index(drop=True)
     info = {b["id"]: b for b in batches()}
@@ -1737,6 +1738,9 @@ def _export_frame(df: pd.DataFrame, anonymous: bool = False) -> pd.DataFrame:
            for b in out["batch"]]
     out.insert(out.columns.get_loc("batch") + 1, "batch_label", lab)
     out.insert(out.columns.get_loc("batch_label") + 1, "file", fil)
+    if anonymous:
+        for c in ANONYMOUS_EMPTY:
+            out[c] = ""
     for c in out.columns:
         if out[c].dtype == object or pd.api.types.is_string_dtype(out[c]):
             out[c] = out[c].map(_no_formula)
@@ -1748,7 +1752,8 @@ CONTACT_EMAIL = "matthias.busch@tuhh.de"
 CONTACT_NAME = "Matthias Busch, authors of ExCorr 2.0"
 OUTBOX_KEEP = 20             # attachments kept in the outbox folder (the newest)
 SEND_PREVIEW = 8             # rows shown in the page before the mail is opened
-OUTBOX_NAME = re.compile(r"^excorr2_samples_\d{8}-\d{6}(?:-\d{1,3})?\.xlsx$")
+OUTBOX_NAME = re.compile(r"excorr2_samples_\d{8}-\d{6}(?:-[0-9a-f]{6}|-\d{1,3})?\.xlsx")   # fullmatch only
+ANONYMOUS_EMPTY = ("batch_label", "file", "messages")   # emptied with "leave out the labels and file names"
 SEND_BOOKKEEPING = ("own_id, batch, row (the row number in your file), added_at, origin, messages (how the values "
                     "were read), batch_label and file (the label and the file name of the import, not its folder)")
 
@@ -1758,32 +1763,40 @@ def outbox_dir() -> pathlib.Path:
 
 
 def outbox() -> list[dict]:
-    """The attachments written for mails, newest first: [{"name", "bytes", "date"}]."""
+    """The attachments written for mails, newest first (by modification time, then name): [{"name", "bytes",
+    "date"}]."""
     d = outbox_dir()
     out = []
     for p in d.glob("excorr2_samples_*.xlsx") if d.is_dir() else []:
-        if not OUTBOX_NAME.match(p.name):
+        if not OUTBOX_NAME.fullmatch(p.name):
             continue
         try:
             st = p.stat()
         except OSError:
             continue
-        out.append({"name": p.name, "bytes": int(st.st_size),
+        out.append({"name": p.name, "bytes": int(st.st_size), "_t": st.st_mtime_ns,
                     "date": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")})
-    return sorted(out, key=lambda x: _outbox_order(x["name"]), reverse=True)
+    out.sort(key=lambda x: (x["_t"], x["name"]), reverse=True)
+    for x in out:
+        del x["_t"]
+    return out
 
 
-def _outbox_order(name: str) -> tuple:
-    """(time stamp, number of the file within that second) of an attachment's name: the newest sorts last."""
-    m = re.match(r"^excorr2_samples_(\d{8}-\d{6})(?:-(\d+))?\.xlsx$", name)
-    return (m.group(1), int(m.group(2) or 1)) if m else ("", 0)
+def _prune_outbox(keep_name: str) -> None:
+    """Keeps the OUTBOX_KEEP newest attachments; the one just written (keep_name) always stays."""
+    others = [x["name"] for x in outbox() if x["name"] != keep_name]
+    for name in others[max(0, OUTBOX_KEEP - 1):]:
+        try:
+            (outbox_dir() / name).unlink()
+        except OSError:
+            pass
 
 
 def outbox_file(name) -> pathlib.Path:
     """The attachment of this name in the outbox: names only (no folders), as outbox() lists them; KeyError
     when there is none, ValueError for a name that is no attachment's."""
     name = str(name or "")
-    if not OUTBOX_NAME.match(name):
+    if not OUTBOX_NAME.fullmatch(name):
         raise ValueError("Not a file of the outbox: give its name as the page lists it.")
     p = outbox_dir() / name
     if not p.is_file():
@@ -1797,13 +1810,10 @@ def delete_outbox(name) -> None:
 
 
 def _usable_reasons(df: pd.DataFrame) -> list[str]:
-    """Per stored sample: why it is not attached ("" if it is): a readable structure and a value."""
-    ok = df["smiles_ok"].fillna(False).astype(bool).to_numpy() if "smiles_ok" in df.columns else \
-        np.ones(len(df), bool)
-    struct = df["isomeric_SMILES"].astype(str).str.strip().to_numpy()
-    ie = pd.to_numeric(df["IE"], errors="coerce").to_numpy(float)
-    return ["no readable structure" if not (o and s) else "no value" if not np.isfinite(v) else ""
-            for o, s, v in zip(ok, struct, ie)]
+    """Per stored sample: why it is not attached ("" if it is). One rule with the training, the data view and the
+    map (training._reasons): a readable structure and a finite IE of at most 100 %."""
+    from . import training
+    return list(training._reasons(df)) if len(df) else []
 
 
 def mail_text(n: int, version: str, build: str) -> tuple[str, str]:
@@ -1843,22 +1853,17 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
     if not len(keep):
         raise ValueError("There is no sample to send: " + (
             ("none is stored yet." if batch_ids is None else "the chosen imports hold none.") if not len(df) else
-            "none of them has both a readable structure and a value."))
+            "none of them has a readable structure and a value of at most 100 %."))
     out = _export_frame(keep, anonymous)
     d = outbox_dir()
     d.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    p = d / f"excorr2_samples_{stamp}.xlsx"
-    k = 2
-    while p.exists():
-        p = d / f"excorr2_samples_{stamp}-{k}.xlsx"
-        k += 1
+    while True:                                   # a random part: a name is never used twice
+        p = d / f"excorr2_samples_{stamp}-{secrets.token_hex(3)}.xlsx"
+        if not p.exists():
+            break
     _atomic(p, lambda t: out.to_excel(t, index=False, engine="openpyxl"))
-    for old in outbox()[OUTBOX_KEEP:]:
-        try:
-            (d / old["name"]).unlink()
-        except OSError:
-            pass
+    _prune_outbox(p.name)
     subject, body = mail_text(len(out), version, build)
     from .data import py
     head = out.head(SEND_PREVIEW)
@@ -1866,7 +1871,7 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
             "batches": None if batch_ids is None else sorted({str(b) for b in batch_ids}),
             "left_out": [{"reason": r, "count": c} for r, c in left.items()],
             "columns": list(out.columns), "rows": [[py(v) for v in r] for r in head.itertuples(index=False)],
-            "anonymous": bool(anonymous), "bookkeeping": SEND_BOOKKEEPING,
+            "anonymous": bool(anonymous), "bookkeeping": SEND_BOOKKEEPING, "emptied": list(ANONYMOUS_EMPTY),
             "to": CONTACT_EMAIL, "to_name": CONTACT_NAME, "subject": subject, "body": body,
             "outbox": outbox()}
 

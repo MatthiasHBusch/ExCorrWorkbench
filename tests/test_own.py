@@ -706,13 +706,13 @@ def test_sending_prepares_the_attachment_and_opens_the_mail(client, dataset, no_
     r = client.post("/api/own/send/prepare", json={"batches": None, "anonymous": False}, headers=H)
     assert r.status_code == 200, r.text
     p = r.json()
-    assert p["samples"] == 2 and p["selected"] == 3 and p["left_out"] == [{"reason": "no value", "count": 1}]
+    assert p["samples"] == 2 and p["selected"] == 3 and p["left_out"] == [{"reason": "no finite IE value", "count": 1}]
     assert p["to"] == own.CONTACT_EMAIL == "matthias.busch@tuhh.de"
     assert p["subject"] == "Data for ExCorr: 2 measurements"
     assert "attached are 2 measurements of inhibition efficiency in the column names of ExCorr 2.0" in p["body"]
     assert "CC BY 4.0: yes / no" in p["body"] and "unpublished" in p["body"]
     f = own.outbox_dir() / p["file"]
-    assert f.is_file() and own.OUTBOX_NAME.match(p["file"]) and p["folder"] == str(own.outbox_dir())
+    assert f.is_file() and own.OUTBOX_NAME.fullmatch(p["file"]) and p["folder"] == str(own.outbox_dir())
     x = pd.read_excel(f, dtype=str, keep_default_na=False)
     assert "isomeric_SMILES" in x.columns and "Temperatue_Celsius" in x.columns and len(x) == 2
     assert set(x["batch_label"]) == {"my screening"} and set(x["file"]) == {"lab.csv"}
@@ -745,9 +745,91 @@ def test_sending_prepares_the_attachment_and_opens_the_mail(client, dataset, no_
 
 
 def test_the_outbox_keeps_the_newest(dataset, monkeypatch):
+    import os
     own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
     monkeypatch.setattr(own, "OUTBOX_KEEP", 2)
-    names = [own.prepare_send()["file"] for _ in range(4)]
+    # the same second and the same random part twice: the name is never reused, the file returned always exists
+    parts = iter(["aaaaaa", "aaaaaa", "bbbbbb", "aaaaaa", "cccccc", "dddddd", "eeeeee"])
+    monkeypatch.setattr(own.secrets, "token_hex", lambda n: next(parts))
+    real = own.datetime.datetime
+
+    class Frozen(real):                                   # every file in the same second
+        @classmethod
+        def now(cls, tz=None):
+            return real(2026, 12, 16, 10, 0, 0)
+    import types
+    monkeypatch.setattr(own, "datetime", types.SimpleNamespace(datetime=Frozen, date=own.datetime.date,
+                                                                time=own.datetime.time))
+    names = []
+    for i in range(4):
+        p = own.prepare_send()
+        assert (own.outbox_dir() / p["file"]).is_file() and p["file"] not in names
+        os.utime(own.outbox_dir() / p["file"], (1_700_000_000 + i, 1_700_000_000 + i))   # distinct times
+        names.append(p["file"])
     assert [x["name"] for x in own.outbox()] == names[::-1][:2]
+    # the file just written stays even when older files carry later times
+    for x in own.outbox():
+        os.utime(own.outbox_dir() / x["name"], (1_900_000_000, 1_900_000_000))
+    new = own.prepare_send()["file"]
+    assert new in [x["name"] for x in own.outbox()] and len(own.outbox()) == 2
     with pytest.raises(ValueError, match="no sample to send"):
         own.prepare_send(batch_ids=[])
+
+
+
+def test_one_rule_for_usable_samples_when_sending(dataset, no_mail):
+    from excorr_workbench import training
+    t = table(["SMILES", "IE"], [[BTA, "92"], ["NC(N)=S", "120"], ["CCO", "50"]])
+    own.add(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    s = own.samples()
+    s.loc[s["isomeric_SMILES"] == "CCO", "IE"] = np.nan
+    own._write_samples(s)
+    p = own.prepare_send()
+    assert p["samples"] == 1 == int(training.usable(own.samples()).sum())
+    assert sorted((x["reason"], x["count"]) for x in p["left_out"]) == [("IE above 100 %", 1),
+                                                                         ("no finite IE value", 1)]
+    x = pd.read_excel(own.outbox_dir() / p["file"], dtype=str, keep_default_na=False)
+    assert x["isomeric_SMILES"].tolist() == [BTA]
+
+
+def test_leaving_out_the_labels_empties_the_messages_too(dataset, no_mail):
+    t = table(["SMILES", "IE", "metal", "conc"], [[BTA, "92", "Kupfer-Lab Mueller", "weird conc Secret"]],
+              name="Mueller_lab.csv")
+    own.add(t, {"isomeric_SMILES": 0, "IE": 1, "BaseMaterial": 2, "conc_value": 3}, dataset.df, label="Lab Mueller")
+    assert "Secret" in own.samples()["messages"].iloc[0] or "Mueller" in own.samples()["messages"].iloc[0]
+    p = own.prepare_send(anonymous=True)
+    assert p["emptied"] == ["batch_label", "file", "messages"]
+    x = pd.read_excel(own.outbox_dir() / p["file"], dtype=str, keep_default_na=False)
+    for c in p["emptied"]:
+        assert set(x[c]) == {""}
+        assert {r[p["columns"].index(c)] for r in p["rows"]} <= {"", None}
+    js = (own.pathlib.Path(own.__file__).parent / "web" / "own.js").read_text(encoding="utf-8")
+    assert "r.emptied" in js
+
+
+def test_outbox_names_and_the_subject_are_checked(client, dataset, no_mail):
+    own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    p = own.prepare_send()
+    with pytest.raises(ValueError):
+        own.outbox_file(p["file"] + "\n")
+    assert not own.OUTBOX_NAME.fullmatch(p["file"] + "\n")
+    r = client.post("/api/own/send/open", json={"file": p["file"], "subject": "x" * 201, "body": ""}, headers=H)
+    assert r.status_code == 422 and no_mail == []
+    assert client.post("/api/own/send/open", json={"file": p["file"], "subject": "x" * 200, "body": ""},
+                       headers=H).status_code == 200
+
+
+def test_the_panel_locks_while_a_mail_is_opened(client):
+    """own.js: Cancel, the switch and the text are locked while /send/open runs, a file whose open was started is
+    never deleted by the panel, and after a success the main button stays disabled ("open it again" asks for a
+    second draft). Checked in the source: the page itself is tried by hand."""
+    js = client.get("/own.js").text
+    i = js.index("function openMail(")
+    body = js[i:js.index("\n  }\n", i)]
+    assert body.index("SEND.opened = true") < body.index('call("own/send/open"')
+    assert "setSendBusy(true)" in body and "open it again" in body
+    assert 'document.getElementById("s-open").disabled = true' in body
+    lock = js[js.index("function setSendBusy("):]
+    assert all(x in lock[:400] for x in ('"s-cancel"', '"s-anon"', '"s-subject"', '"s-body"'))
+    close = js[js.index("function closeSend("):]
+    assert "if (sendBusy) return;" in close[:200]

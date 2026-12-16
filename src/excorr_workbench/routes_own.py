@@ -184,7 +184,7 @@ class PrepareQ(BaseModel):
 
 class OpenQ(BaseModel):
     file: str = Field(max_length=200)                   # a name of the outbox, no folder
-    subject: str = Field(max_length=500)
+    subject: str = Field(max_length=200)
     body: str = Field(max_length=20000)
 
 

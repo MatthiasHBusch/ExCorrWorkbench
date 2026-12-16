@@ -41,7 +41,7 @@ little and can be left empty; the line under each row shows what the models will
 interval from each chosen model, how far the molecule and the conditions are from the measured data, the measured
 values of near compounds with their sources, how much the models disagree, the error that predictions this far from
 their training data had in the cross-validation, and a verdict (inside, borderline, outside) with its rules. "Inside"
-means supported by data, not accurate: expect a rough estimate, not a measurement (page `limits`). The prediction is not an agent tool in this version.
+means supported by data, not accurate: expect a rough estimate, not a measurement (page `limits`). While the web app runs, the agent can ask the ready models too (tool `predict`, page `agent`).
 With samples of your own (page Your data) the models are fitted on ExCorr 2.0 and your samples, each counting 3 times
 a row of ExCorr 2.0 by default; the box of the models says which training set is ready, and the switch "use my
 samples" and the weight are there too. The expected error stays the one of ExCorr 2.0 alone (page `overview`).
@@ -67,8 +67,13 @@ its uncertainty and its nearest measured analogues; read them as a ranking with 
 The page Active learning proposes batches of experiments: make a campaign with the test system as its target
 conditions and the candidates as its pool, choose exploration (largest uncertainty first), exploitation (best
 predicted value first) or a balance of the two, and propose a batch; enter the measured values as they come in, and
-they are used for the next batch. The candidates of one batch are kept apart by treating each pick as if it had been
-measured at its predicted value (a placeholder, never stored as data). Before relying on the uncertainty, run the
+they are used for the next batch. Each pick is treated as if it had been measured at its predicted value (a
+placeholder, never stored as data), which lowers the uncertainty of its neighbours and so spreads exploration; for
+exploitation, a candidate too similar to a pick of the batch (Tanimoto above a limit, 0.7 by default) is skipped, and
+in every strategy a stereoisomer of a pick or of an open proposal is skipped. Measured values are accepted from IE
+-10,000 % to 100 %. The section Evaluation compares each measured proposal with the prediction stored when it was
+proposed, per batch and over all batches, as a table and as plots; it shows how far the predictions were off here, not
+how good they will be for the next batch. Before relying on the uncertainty, run the
 uncertainty check of that page on a subset of ExCorr 2.0 close to your system: it shows whether the predicted
 uncertainty ordered the actual errors there.
 

@@ -149,10 +149,51 @@
     return EXR.api("view/own").then(function (o) { OWN.info = o; }, function () { OWN.info = null; }).then(function () {
       renderFilters();
       apply();
+      agentJoin();                                    // agent (stage 4)
     });
   }).catch(function (e) {
     document.getElementById("loading").textContent = "The server does not answer: " + e.message;
   });
+
+  /* ---- agent (stage 4): what this page shows, and the state an agent asks it to show (agent.js) ----
+     state: {filters (the filter spec as the server reads it), sort, desc, page (from 1), select (a sample_id whose
+     detail is open), own (show my samples)} */
+  function agentJoin() {
+    if (!EXR.agent) return;
+    EXR.agent.page({
+      state: function () {
+        var c = document.getElementById("counts");
+        return { state: { filters: spec(), sort: view.sort, desc: view.desc, page: view.page + 1, select: view.sel,
+          own: ownShown() },
+          words: "Data view: " + (c ? c.textContent : "") + "; page " + (view.page + 1) + " of " + view.pages +
+            ", sorted by " + view.sort + (view.desc ? " (descending)" : "") +
+            (view.sel ? "; the row " + view.sel + " is open in the detail panel" : "") };
+      },
+      apply: function (s) {
+        var done = [], refused = EXR.agent.unknown(s, ["filters", "sort", "desc", "page", "select", "own"]);
+        if (s.filters && typeof s.filters === "object") {
+          dropSelection();
+          F = fromSpec(s.filters);
+          if (s.filters.structures && s.filters.structures.length) F.structures = s.filters.structures;
+          done.push("filters");
+        }
+        if (typeof s.sort === "string" && s.sort) { view.sort = s.sort; view.desc = !!s.desc; done.push("sort"); }
+        if (typeof s.own === "boolean") {
+          try { sessionStorage.setItem(OWN_KEY, s.own ? "1" : "0"); } catch (e) { /* storage off */ }
+          done.push("own");
+        }
+        if (s.page != null && isFinite(s.page)) { view.page = Math.max(0, Math.round(+s.page) - 1); done.push("page"); }
+        renderFilters();
+        apply(s.page != null && isFinite(s.page));
+        if (typeof s.select === "string" && s.select) { view.sel = s.select; showDetail(s.select); done.push("select"); }
+        return { applied: done, refused: refused };
+      },
+      refresh: function () {
+        EXR.api("view/own").then(function (o) { OWN.info = o; renderOwnBox(); apply(true); }, function () {});
+      }
+    });
+  }
+  /* ---- end agent (stage 4) ---- */
 
   /* ---------------------------------------------------------------- query */
   function apply(keepPage) {

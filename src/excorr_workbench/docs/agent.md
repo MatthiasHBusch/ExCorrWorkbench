@@ -1,8 +1,10 @@
 # Working with the agent (Claude Desktop)
 
 The workbench has an agent link: Claude Desktop can read ExCorr 2.0 through it, search structures, compare compounds
-inside papers and read these pages. You need no API key: the agent is your own Claude Desktop. In this version the
-agent only reads; it cannot change anything.
+inside papers and read these pages. You need no API key: the agent is your own Claude Desktop. While the web app of
+the workbench runs, the agent can also work beside you in it: see what your pages show, open a page and set its
+filters to show you something, add your own measurements, and lead you through an active-learning campaign. How far
+it may go is your choice, in the header of every page (section "What the agent may do").
 
 ## How to ask
 
@@ -39,7 +41,71 @@ The pages are also resources (`excorr://docs/overview`, `.../data`, `.../limits`
 state is `excorr://state`, and the prompt `next_step` lets the agent suggest what to do next. Every answer is capped
 (about 50,000 characters) and says when something was cut.
 
-Not agent tools in this version: predictions (they are on the page Predict of the web app).
+The tools above read the data file and work without the web app. The tools of the next section need the running
+web app.
+
+## What the agent may do
+
+The control **Agent: steer** in the header of every page opens a small menu with the levels and the list of what
+the agent did. One level holds for the whole workbench; only you change it, there. No tool of the agent can change
+it.
+
+| level | the agent may | tools |
+|---|---|---|
+| off | nothing of the running app: no page, no samples of yours, no campaigns. The tools on the data of ExCorr 2.0 (above) keep working: they read the public data, not your session | `guide` |
+| look | see what you see: the open pages and what they show, your samples and their imports, your campaigns, the status of the models; predictions with the models that are ready | `pages`, `own_imports`, `own_rows`, `models_status`, `predict`, `campaign_list`, `campaign_get`, `job_status`; `campaign_transfer` with `check_only`, `uncertainty_check` with `estimate_only` or a check's id |
+| steer | as look, and change what you see: open a page, set the filters of the data view or the map, select a row or a structure, open a campaign and scroll to a section, fill the rows of Predict (not run them), show you a note | `open_page`, `set_view`, `show_note` |
+| edit | as steer, and change your data: read a table of your measurements (rows the agent gives, or a file you name), check and add them, remove an import, create and change campaigns, set a pool, enter and correct results you give it, mark proposals, add results to your data, change the training settings | `own_preview`, `own_check`, `own_add`, `own_remove`, `set_training`, `campaign_create`, `campaign_pool`, `campaign_settings`, `campaign_result`, `campaign_not_measured`, `campaign_transfer`, `campaign_delete` |
+| run | as edit, and start computations: prepare the models, propose a batch, run an uncertainty check, cancel a job | `prepare_models`, `campaign_propose`, `uncertainty_check`, `job_cancel` |
+
+The default is **steer**. A step above the level is refused and changes nothing; the agent is told which level it
+needs and that only you can change it, and should ask you. Some things no agent can do at any level: send or prepare
+the mail to the authors, open a file dialog, write a file, choose the data file, stop the workbench, change the level.
+
+What you see of it:
+
+- **The activity list** behind the control: every call of the agent with the time, the tool and what it did or why
+  it was refused (the last 200 since the workbench started; "clear" empties it). A file the agent read is listed
+  with its full path.
+- **A line** when the agent changed the view, for example "The agent opened the page Active learning with campaign,
+  section", with **Undo**, which brings back what the page showed before.
+- **Notes** of the agent ("The agent: …") at the top right of the page; × closes one.
+- **Marks in your data**: an import the agent added carries `by: "agent"`, and a campaign keeps a log of the agent's
+  changes (a result it entered is marked `by: "agent"`).
+
+Files: the agent may give the rows of a table itself, or name a file with a table ending of the import (.csv, .tsv,
+.txt, .xlsx, .xlsm, .parquet). The workbench reads that file once, at level edit; the pages themselves read only files
+you chose in their file dialog.
+
+**What the level is, and what it is not.** It is a rule for agents that work through the workbench's MCP server: the
+server sends every request of the agent with a mark, the workbench refuses a marked request above the level, and the
+page checks every command again before it shows it. It is not a protection against other programs: any program on
+this computer that calls the workbench directly acts as you (the workbench has no accounts), and a program could
+send the mark as well. Keep the level as low as your work allows, and look at the activity list.
+
+### Leading a campaign
+
+An agent can take you through a campaign of the page Active learning step by step (the tool `guide` lists the steps;
+the prompt `campaign_walkthrough` starts it). For example, at level run:
+
+1. You: "Find me a better inhibitor for copper in 0.6 M NaCl at 30 C, 5 mM, impedance; take the triazoles of
+   ExCorr 2.0 as candidates." The agent creates the campaign (`campaign_create`), opens it for you
+   (`open_page` with the campaign), builds the pool from a subset of ExCorr 2.0 (`campaign_pool`, source `subset`)
+   and tells you how many candidates it holds and how many were measured already.
+2. It proposes a batch (`campaign_propose`, a background job, then `job_status`), shows you the proposals
+   (`set_view` with the section `propose`) and says how uncertain the predictions are.
+3. You measure and tell the agent the values: "benzotriazole 83 %, the second one I could not measure". It enters
+   83 % for that proposal (`campaign_result`) and marks the other (`campaign_not_measured`). It never enters a
+   predicted value, or a value you did not give it.
+4. Next round: `campaign_propose` again. At the end, `campaign_transfer` adds the measured results to your samples
+   after showing what would be added.
+
+At level edit the same works except the steps that compute: the agent asks you to press "Propose" on the page. At
+level look or steer it can explain and show, and you make the changes.
+
+To add your own measurements, the agent reads them (`own_preview`), shows you the proposed assignment of the columns,
+checks them (`own_check`) and adds them (`own_add`); `guide` with the topic `own_data` lists the steps. Sending them to
+the authors stays your step on the page Your data.
 
 ## Your data and the conversation
 

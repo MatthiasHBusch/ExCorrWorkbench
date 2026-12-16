@@ -126,10 +126,67 @@
       renderBar();
       renderSel();
       poll();
+      agentJoin();                                    // agent (stage 4)
     });
   }).catch(function (e) {
     document.getElementById("loading").textContent = "The server does not answer: " + e.message;
   });
+
+  /* ---- agent (stage 4): what the map shows, and the state an agent asks it to show (agent.js) ----
+     state: {filters (the map's own filters {df, facets of base metal, medium family and method, text}, or any
+     filter spec of the data view, which the map then uses as "the filters of the data view"), layout (umap, pca),
+     color (a property of the map, e.g. IP_median), pick (the InChIKey of the structure whose detail is open)} */
+  function agentJoin() {
+    if (!EXR.agent) return;
+    var OWN_KEYS = OWN_FACETS.map(function (f) { return f[0]; });
+    function ownFilters(s) {                          // only what the map's own panel can show
+      return Object.keys(s).every(function (k) {
+        return k === "df" || k === "text" || (k === "facets" && Object.keys(s.facets || {}).every(function (c) {
+          return OWN_KEYS.indexOf(c) >= 0;
+        }));
+      }) && (s.df == null || s.df === "on" || s.df === "all");
+    }
+    EXR.agent.page({
+      state: function () {
+        var c = document.getElementById("mapcounts");
+        return { state: { filters: spec(), layout: view.layout, color: view.color, pick: view.picked },
+          words: "Map (" + view.layout.toUpperCase() + ", colour " + ((PROPS[view.color] || {}).label || view.color) +
+            "): " + (c ? c.textContent : "") + "; rows: " + describe(spec()) +
+            (view.picked ? "; the structure " + view.picked + " is open in the detail panel" : "") +
+            (view.selection ? "; " + view.selection.length + " structures selected" : "") };
+      },
+      apply: function (s) {
+        var done = [], refused = EXR.agent.unknown(s, ["filters", "layout", "color", "pick"]);
+        if (s.filters && typeof s.filters === "object") {
+          if (ownFilters(s.filters)) {
+            var facets = {};
+            Object.keys(s.filters.facets || {}).forEach(function (k) {
+              facets[k] = {};
+              (s.filters.facets[k] || []).forEach(function (v) { facets[k][v] = 1; });
+            });
+            F = { df: s.filters.df === "all" ? "all" : "on", facets: facets, text: String(s.filters.text || "") };
+            DV = null;
+          } else {
+            DV = s.filters;
+          }
+          done.push("filters");
+        }
+        if (s.layout === "umap" || s.layout === "pca") { view.layout = s.layout; done.push("layout"); }
+        else if (s.layout != null) refused.push("layout: umap or pca");
+        if (typeof s.color === "string" && s.color) {
+          if (!P || (PROPS[toIP(s.color)] && offered(PROPS[toIP(s.color)]))) { view.color = toIP(s.color); done.push("color"); }
+          else refused.push("color: no property " + s.color);
+        }
+        if (typeof s.pick === "string" && s.pick) { view.picked = s.pick; done.push("pick"); }
+        saveState();
+        renderFilters();
+        renderBar();
+        if (P) load(); else if (view.picked) showDetail(view.picked);
+        return { applied: done, refused: refused };
+      }
+    });
+  }
+  /* ---- end agent (stage 4) ---- */
 
   function message(html) {
     var m = document.getElementById("mapmsg");

@@ -25,6 +25,11 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'u
 ROUTERS = [routes_data.router, routes_map.router, routes_predict.router, routes_own.router]
 from . import routes_campaigns  # noqa: E402 - stage 3, active-learning campaigns
 ROUTERS.append(routes_campaigns.router)
+# ---- agent (stage 4): the agent's routes; every router gets the agent's guard (agent.py) ----
+from fastapi import Depends  # noqa: E402
+from . import agent, routes_agent  # noqa: E402
+ROUTERS.append(routes_agent.router)
+# ---- end agent (stage 4) ----
 
 
 def _finite(v):
@@ -48,6 +53,7 @@ def create_app(dataset: Dataset | None = None, data_error: str | None = None, au
     app.state.download = release.Download()
     if auto_download and dataset is None and release.sources():
         app.state.download.start(on_done=lambda p: routes_data.use_data(app, p))
+    agent.install(app)            # agent (stage 4): the activity list; inside the guard below, which runs first
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -79,6 +85,6 @@ def create_app(dataset: Dataset | None = None, data_error: str | None = None, au
         return JSONResponse({"detail": f"Invalid request: {text}.", "errors": errors}, status_code=422)
 
     for r in ROUTERS:
-        app.include_router(r)
+        app.include_router(r, dependencies=[Depends(agent.guard)])      # agent (stage 4): the level of each route
     app.mount("/", StaticFiles(directory=WEB, html=True), name="web")
     return app

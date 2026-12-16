@@ -31,22 +31,58 @@ def no_real_calls(monkeypatch):
     monkeypatch.setattr(mailer, "MAPI_SETTLE", 0.2)
 
 
-class FakeProc:
-    """A child process: its output lines; block=True keeps the output open (the MAPI call still blocks)."""
+class FakeStdin:
+    def __init__(self, proc, broken=False):
+        self.proc, self.broken, self.text, self.closed = proc, broken, "", False
 
-    def __init__(self, lines, block=False, rc=0):
-        self.release = threading.Event()
+    def write(self, t):
+        if self.broken or self.closed:
+            raise BrokenPipeError(32, "The pipe has been ended")
+        self.text += t
+        if t == "go\n":
+            self.proc.go.set()
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+        self.proc.stopped.set()
+
+
+class FakeProc:
+    """A child process. lines: its output; "<go>" waits for the line "go" on stdin (no "go" before stdin closes:
+    the child ends without calling, as the real one); block=True keeps the output open at the end (the MAPI call
+    still blocks)."""
+
+    def __init__(self, lines, block=False, rc=0, broken=False):
+        self.go, self.stopped, self.release = threading.Event(), threading.Event(), threading.Event()
         self._lines, self._block, self.rc = lines, block, rc
+        self.stdin = FakeStdin(self, broken)
+        self.killed = False
+        self.after_go = []
         self.stdout = self._out()
 
     def _out(self):
         for x in self._lines:
+            if x == "<go>":
+                while not self.go.is_set() and not self.stopped.is_set() and not self.killed:
+                    self.go.wait(0.01)
+                if not self.go.is_set():
+                    return
+                continue
+            if self.go.is_set():
+                self.after_go.append(x)
             yield x + "\n"
         if self._block:
             self.release.wait(5)
 
     def wait(self, timeout=None):
         return self.rc
+
+    def kill(self):
+        self.killed = True
+        self.release.set()
 
 
 @pytest.fixture()
@@ -73,21 +109,23 @@ def test_windows_mapi_opened_while_the_call_blocks(monkeypatch, att):
     procs = []
 
     def spawn(args):
-        procs.append(FakeProc(["calling Microsoft Outlook"], block=True))
+        procs.append(FakeProc(['ready "Microsoft Outlook"', "<go>", "calling"], block=True))
         return procs[-1]
     calls = record(monkeypatch, "win32", spawn=spawn)
     r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
     procs[0].release.set()
     assert r["method"] == "mapi" and r["attached"] and r["tried"] == [] and att.name in r["message"]
     (kind, args), = calls
-    assert kind == "spawn" and args[0] == sys.executable and args[1] == "-c" and "_mapi_main" in args[2]
-    a = json.loads(args[3])
-    assert a == {"to": TO, "name": NAME, "subject": SUBJECT, "body": BODY, "attachment": str(att)}
+    assert kind == "spawn" and args[:3] == [sys.executable, "-I", "-c"] and args[3] == mailer.CHILD and len(args) == 4
+    first, go = procs[0].stdin.text.split("\n")[:2]
+    assert json.loads(first) == {"to": TO, "name": NAME, "subject": SUBJECT, "body": BODY, "attachment": str(att)}
+    assert go == "go" and procs[0].stdin.closed
 
 
-@pytest.mark.parametrize("lines,ok", [(["calling X", "result 0"], True), (["calling X", "result 1"], True),
-                                      (["calling X", "result 26"], False), (["no provider"], False), ([], False),
-                                      (["calling X", "result"], False)])
+@pytest.mark.parametrize("lines,ok", [(["ready X", "<go>", "calling", "result 0"], True),
+                                      (["ready X", "<go>", "calling", "result 1"], True),
+                                      (["ready X", "<go>", "calling", "result 26"], False), (["no provider"], False),
+                                      ([], False), (["ready X", "<go>", "calling", "result"], False)])
 def test_mapi_results(monkeypatch, att, lines, ok):
     calls = record(monkeypatch, "win32", spawn=lambda a: FakeProc(lines))
     r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
@@ -180,3 +218,70 @@ def test_the_layout_of_the_simple_mapi_structures():
     assert msg.lpFiles[0].nPosition == 0xFFFFFFFF
     assert msg.lpszSubject == SUBJECT and msg.lpszNoteText == BODY
     assert mailer.MAPI_DIALOG | mailer.MAPI_LOGON_UI == 0x9
+
+
+def test_the_child_is_isolated_and_needs_only_the_standard_library():
+    args = mailer.mapi_args()
+    assert args[:3] == [sys.executable, "-I", "-c"] and len(args) == 4
+    assert "excorr_workbench" not in mailer.CHILD
+    compile(mailer.CHILD, "<child>", "exec")                       # compiled only, never run
+    imports = [x.split()[1:] for x in mailer.CHILD.splitlines() if x.strip().startswith(("import ", "from "))]
+    assert {m.strip(",") for x in imports for m in x} <= {"ctypes", "json", "sys", "winreg"}
+
+
+@pytest.mark.parametrize("body", ["ä" * 20000, '"' * 15000, "\n".join(["x" * 100] * 190)])
+def test_a_long_text_goes_through_stdin_not_the_command_line(monkeypatch, att, body):
+    procs = []
+
+    def spawn(args):
+        assert sum(len(a) for a in args) < 8000                    # the command line never holds the mail
+        procs.append(FakeProc(["ready X", "<go>", "calling", "result 0"]))
+        return procs[-1]
+    record(monkeypatch, "win32", spawn=spawn)
+    r = mailer.open_mail(TO, NAME, SUBJECT, body, att)
+    assert r["method"] == "mapi" and json.loads(procs[0].stdin.text.split("\n")[0])["body"] == body
+
+
+def test_a_fault_of_ours_is_said_so(monkeypatch, att):
+    record(monkeypatch, "win32", spawn=lambda a: FakeProc(["ready X"], broken=True))
+    r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
+    assert r["method"] == "mailto" and "The workbench could not hand the mail" in r["message"] and r["fault"]
+    record(monkeypatch, "win32", spawn=lambda a: (_ for _ in ()).throw(OSError(206, "The filename is too long")))
+    r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
+    assert "could not start" in r["fault"] and "no mail program" not in r["fault"]
+    record(monkeypatch, "win32", spawn=lambda a: FakeProc(["no provider"]))
+    assert mailer.open_mail(TO, NAME, SUBJECT, BODY, att)["fault"] == ""
+
+
+def test_a_slow_child_is_stopped_before_it_can_call(monkeypatch, att):
+    monkeypatch.setattr(mailer, "MAPI_START", 0.1)
+    procs = []
+    started = threading.Event()
+
+    class Slow(FakeProc):
+        def _out(self):
+            started.wait(0.5)                          # "ready" only after the parent gave up
+            self.release.wait(0.3)
+            yield from super()._out()
+
+    def spawn(args):
+        procs.append(Slow(["ready X", "<go>", "calling", "result 0"]))
+        return procs[-1]
+    record(monkeypatch, "win32", spawn=spawn)
+    r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
+    started.set()
+    import time
+    time.sleep(0.4)
+    p = procs[0]
+    assert r["method"] == "mailto" and p.killed and p.stdin.closed and not p.go.is_set()
+    assert "go" not in p.stdin.text.split("\n")[1:] and p.after_go == []
+
+
+def test_a_long_subject_is_cut_too():
+    for subject in ("S" * 3000, "😀" * 500, "ä%&\"" * 400):
+        url, short = mailer.mailto_url(TO, subject, "body " * 400)
+        assert short and len(url) < mailer.MAILTO_MAX, (subject[:5], len(url))
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        assert q["subject"][0].endswith("…") and subject.startswith(q["subject"][0][:-1])
+        raw = url.split("subject=")[1].split("&")[0]
+        assert urllib.parse.unquote(raw, errors="strict") == q["subject"][0]     # no broken percent escape

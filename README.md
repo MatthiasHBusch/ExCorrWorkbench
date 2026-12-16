@@ -53,12 +53,23 @@ use it through MCP.
 
 ## Agent link (MCP)
 
-- MCP server for Claude Desktop (stdio, read only): `excorr-workbench-mcp --data ...` or
+- MCP server for Claude Desktop (stdio): `excorr-workbench-mcp --data ...` or
   `python -m excorr_workbench.mcp_server --data ...`. Tools `dataset_overview`, `search_compounds` (name, SMILES,
   InChIKey, substructure, similarity), `get_compound`, `query_measurements` (the filters of the data view),
   `compare_in_cells` (ranking inside one paper under identical conditions, as the paper's scorer defines a cell),
   `get_workspace_state`, `list_docs`, `read_docs`; the doc pages and the state as resources; a prompt `next_step`.
   Every value comes with DOI and locator; every answer is capped at 50,000 characters and says what was cut.
+- The agent beside the user (`agent.py`, `routes_agent.py`, `agent_tools.py`, `web/agent.js`): while the web app
+  runs, further tools act in it: `pages` (what the user sees), `open_page`, `set_view`, `show_note` (steer the open
+  page; the page shows a line with an undo link), `own_*` (the user's samples: rows inline or a table file),
+  `models_status`, `predict`, `prepare_models`, `set_training`, `campaign_*`, `job_*`, `uncertainty_check` and
+  `guide` (the steps of a campaign; prompt `campaign_walkthrough`). What an agent may do is one level for the whole
+  app, set only by the user in the header of every page ("Agent: steer"): off, look, steer, edit, run (default
+  steer). The server refuses an agent request above the level (every route has its level in `agent.ROUTES`; mail,
+  file dialogs, exports and the level itself never), the page checks each command again, and every agent call is
+  listed in the page (activity list). Samples and campaigns the agent changes are marked `by: "agent"`. This is a
+  rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
+  the local API directly acts as the user. Details in `docs/agent.md`.
 - Documentation for chemists and the agent in `src/excorr_workbench/docs/` (overview, data, limits, workflows,
   agent); setting up Claude Desktop is in `docs/agent.md`.
 - Claude Desktop bundle: `python mcpb/build.py` builds `dist/excorr-workbench-<version>.mcpb` (see `mcpb/README.md`).
@@ -119,9 +130,9 @@ use it through MCP.
   parse is kept as a `*.damaged-*` copy, and the page lists such copies. Batches are listed, shown and removed; all
   samples are exported to exactly the chosen file, .csv or .xlsx, in ExCorr 2.0 column names.
 - Sending to the authors (`mailer.py`): *Send to the authors…* (all samples) or *send…* (one import) shows what
-  would be attached (the usable samples, a readable structure and a value, in ExCorr 2.0 column names, with the
-  label and file name of the import, the row numbers and the messages; never the folder of the original file;
-  labels and file names can be left out) and the text of the mail, which can be edited. The attachment is written
+  would be attached (the usable samples, a readable structure and a value of at most 100 %, as for the training,
+  in ExCorr 2.0 column names, with the label and file name of the import, the row numbers and the messages; never
+  the folder of the original file; labels, file names and messages can be left out) and the text of the mail, which can be edited. The attachment is written
   as `.xlsx` into `own/outbox` (the 20 newest kept, each can be deleted). The button opens a mail to
   `matthias.busch@tuhh.de` (`own.CONTACT_EMAIL`) in the user's own mail program: Simple MAPI on Windows (in a child
   process), `xdg-email` elsewhere, else a `mailto:` link without the file plus the folder shown in the file manager
@@ -194,22 +205,36 @@ use it through MCP.
   goal). A batch (1 to 50, default 5) is built one pick at a time: each pick enters the training of the ranking model
   with its predicted value as a placeholder (the GP is fitted again with its hyperparameters kept, and the candidates
   it can reach are predicted again; with the compact model the member SD is scaled by the fall of the GP's latent SD),
-  and open proposals of earlier rounds count as placeholders too. Placeholders are never data: they are never stored
+  and open proposals of earlier rounds count as placeholders too. A placeholder lowers the uncertainty of its
+  neighbours, which spreads exploration and balanced batches; it does not change predicted values, so exploitation
+  skips a candidate whose Tanimoto to a pick of the batch is above a limit (a setting, default 0.7; 1 switches it
+  off). In every strategy a stereoisomer (same first InChIKey block) of a pick or of an open proposal is skipped.
+  While a ranking runs, the goal, target conditions, pool and ranking settings cannot be changed; a ranking whose
+  campaign changed anyway stores nothing. Placeholders are never data: they are never stored
   in your samples, never exported as measurements and never part of the training set of Predict. The ranking runs as
   a background job with progress and can be cancelled; measured on ExCorr 2.0 (16 logical CPUs) a batch of 5 from a
   pool of 1,000 took about 50 s with the GP (a GP fit, 17 s for the pool, 4 s per pick).
-- Results: the measured value of a proposal (IE in % or IP), of any other structure, or from a table; "not measured"
+- Results: the measured value of a proposal (IE in % or IP; finite, IE from -10,000 % to 100 %, i.e. IP from about
+  -2.0 to 4.0, the lowest IE of the training rows of ExCorr 2.0 being -4,834 %; a typed "1,000" is refused as
+  ambiguous, a table follows the comma rule of *Your data*), of any other structure, or from a table; "not measured"
   takes a proposal out of the placeholders; results can be corrected or removed. The history shows per round the
   proposals with predicted and measured values and the best value so far, a chart of measured against predicted IP
   (coloured by round) with its table, and a map of the campaign (ExCorr 2.0 in grey, tested, the current batch, the
   rest of the pool; each layer can be switched off; positions from the layout of the page Map, structures not in it
   placed once and kept in `map.parquet`). *Add the measured results to my data* copies them into your samples as one
   import (label = campaign name, origin `campaign:<id>`) through the duplicate check of *Your data*; they are then
-  counted through your samples, not twice. *Export* writes the measured results as .csv or .xlsx.
+  counted through your samples, not twice, as long as your samples hold them (after the import is removed there,
+  they count in the campaign again and can be added again). *Export* writes the measured results as .csv or .xlsx.
+- Evaluation: every measured proposal is compared with the prediction stored when it was proposed (mean, SD and,
+  for new proposals, the 90 % interval), per round and over all rounds (bias, mean absolute error, RMSE, the share
+  inside the interval, the rank correlation from four values on, the best value so far), with a plot of predicted and
+  measured values by batch and one of the error beside the stated SD; results for structures that were not proposed
+  have no prediction and are left out. *Export the evaluation* writes the measured proposals and the per-round table.
 - Uncertainty check: the rows of a filtered subset of ExCorr 2.0 (at most 5,000) are held out by paper in 5 folds
   (fewer with fewer papers; at least two papers), each predicted by the ranking model fitted on all other training
   rows; shown are rows, papers, coverage of the 90 % interval, the mean absolute error by fifth of the uncertainty and
-  the rank correlation of uncertainty and absolute error with a 95 % bootstrap interval over papers. Stored with its
+  the rank correlation of uncertainty and absolute error with a 95 % bootstrap interval over papers (none below 10
+  papers), and how many held-out rows had their structure in training from other papers. Stored with its
   settings in `campaigns/checks/`.
 - API (`/api/campaigns`, the header X-ExCorr on every changing request): GET/POST `""` (list, create), GET/POST
   `/{id}` (read, change name/goal/target/settings), POST `/{id}/delete` `{confirm: id}`, `/{id}/restore`,
@@ -459,10 +484,13 @@ src/excorr_workbench/
   evidence.py     compact rows with their source, summaries, cells (one paper, identical conditions) and rankings
   helpdocs.py     the documentation pages (docs/*.md) for the agent and the help panel
   mcp_server.py   MCP server for Claude Desktop (command excorr-workbench-mcp)
+  agent_tools.py  the MCP tools that act in the running web app (over its local API, with the agent header)
+  agent.py        the agent level, the level of every route (guard), the activity list, the pages' sessions
+  routes_agent.py API of the agent (/api/agent/...): level, sessions, activity, commands, tables, predictions
   docs/           documentation for users and the agent (Markdown)
   web/            pages: index.html (data view), map.html (map), predict.html (page Predict), own.html (page
                   Your data), each with its own .js,
-                  common.js (shared, navigation), app.css (basic styles), vendor/ (plotly.min.js, see
+                  common.js (shared, navigation), agent.js and agent.css (the agent control on every page), app.css (basic styles), vendor/ (plotly.min.js, see
                   vendor/NOTICE.txt)
   modeling/       model core (no web code)
     rows.py       the paper's training rows and target, build id, selections (--where)

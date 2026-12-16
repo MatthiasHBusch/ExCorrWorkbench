@@ -62,8 +62,48 @@
       renderIntro();
       wire();
       loadBatches();
+      agentJoin();                                    // agent (stage 4)
     });
   }).catch(function (e) { message(e.message, true); });
+
+  /* ---- agent (stage 4): what this page shows, and the import an agent opens (agent.js); the agent adds samples
+     through the API, never through this page, and nothing here sends a mail ----
+     state: {import: the id of the import whose rows are shown, or null} */
+  function agentJoin() {
+    if (!EXR.agent) return;
+    EXR.agent.page({
+      state: function () {
+        var total = batchList.reduce(function (n, b) { return n + (+b.stored || 0); }, 0);
+        var b = batchList.filter(function (x) { return x.id === openBatch; })[0];
+        return { state: { import: openBatch },
+          words: "Your data: " + total + " samples in " + batchList.length + " imports" +
+            (b ? "; the rows of the import " + (b.label || b.id) + " are shown" : "") +
+            (T ? "; a table is loaded for adding: " + T.file + " (" + T.rows + " rows)" : "") };
+      },
+      apply: function (s) {
+        var refused = EXR.agent.unknown(s, ["import"]);
+        if (!("import" in s)) return { applied: [], refused: refused };
+        if (!s.import) {
+          openBatch = null;
+          document.getElementById("rowsview").innerHTML = "";
+          return loadBatches().then(function () { return { applied: ["import"], refused: refused }; });
+        }
+        return loadBatches().then(function () {
+          if (!batchList.some(function (x) { return x.id === s.import; })) {
+            return { applied: [], refused: refused.concat(["import: no import " + s.import]) };
+          }
+          openBatch = s.import; rowsOffset = 0;
+          renderBatches(batchList.reduce(function (n, b) { return n + (+b.stored || 0); }, 0));
+          showRows();
+          var el = document.getElementById("rowsview");
+          if (el && el.scrollIntoView) el.scrollIntoView({ block: "start" });
+          return { applied: ["import"], refused: refused };
+        });
+      },
+      refresh: function () { loadBatches(); loadTraining(); }
+    });
+  }
+  /* ---- end agent (stage 4) ---- */
 
   function renderIntro() {
     document.getElementById("intro").innerHTML =
@@ -763,7 +803,8 @@
   }
 
   /* ---------------------------------------------------------------- sending to the authors */
-  var SEND = null;          // /own/send/prepare's answer shown in the panel; SEND.opened after the mail was opened
+  var SEND = null;          // /own/send/prepare's answer shown in the panel; SEND.opened once an open was started
+  var sendBusy = false;     // an open is on its way: Cancel, the switch and the text are locked
 
   function openSend(batchIds) {
     prepareSend(batchIds, false, null);
@@ -771,6 +812,7 @@
 
   /* keep: {subject, body} the user wrote (kept when the attachment is written again) */
   function prepareSend(batchIds, anonymous, keep) {
+    if (sendBusy) return;
     var old = SEND;
     var box = document.getElementById("sendview");
     box.hidden = false;
@@ -792,14 +834,15 @@
     var r = SEND, box = document.getElementById("sendview");
     var left = r.left_out.length ? " " + plural(r.selected - r.samples, "sample") + " left out: " +
       r.left_out.map(function (x) { return esc(x.reason) + " (" + esc(x.count) + ")"; }).join(", ") +
-      " (only samples with a readable structure and a value are attached)." : "";
+      " (only samples with a readable structure and a value of at most 100 % are attached)." : "";
     box.innerHTML = "<h2>Send to the authors" + (r.batches ? ": one import" : ": all your samples") + "</h2>" +
       "<p>To: <b>" + esc(r.to_name) + "</b> &lt;" + esc(r.to) + "&gt;</p>" +
       "<p>Attached: " + '<span class="mono">' + esc(r.file) + "</span> with " + plural(r.samples, "sample") +
       (r.selected !== r.samples ? " of " + esc(r.selected) : "") + "." + left + ' The file is in the folder ' +
       '<span class="mono folder">' + esc(r.folder) + "</span>.</p>" +
       '<p class="small">The columns carry the names of ExCorr 2.0. Along with the values go: ' + esc(r.bookkeeping) +
-      ". The folders of your original files are not included. The first rows:</p>" +
+      ". The folders of your original files are not included." + (r.anonymous ? " Left out as you chose: the " +
+      "columns " + esc((r.emptied || []).join(", ")) + " are empty." : "") + " The first rows:</p>" +
       '<div class="mwrap"><table class="mtab"><thead><tr>' + r.columns.map(function (c) {
         return '<th class="cname">' + esc(c) + "</th>";
       }).join("") + "</tr></thead><tbody>" + r.rows.map(function (row) {
@@ -809,9 +852,9 @@
         }).join("") + "</tr>";
       }).join("") + "</tbody></table></div>" +
       '<p><label><input type="checkbox" id="s-anon"' + (r.anonymous ? " checked" : "") + "> leave out the labels " +
-      "and file names of my imports</label></p>" +
+      "and file names of my imports (the columns " + esc((r.emptied || []).join(", ")) + " stay empty)</label></p>" +
       '<label class="block small" for="s-subject">Subject</label><input type="text" id="s-subject" class="subject" ' +
-      'maxlength="500">' +
+      'maxlength="200">' +
       '<label class="block small" for="s-body">Text of the mail (fill in the lines; you can change it here and in ' +
       "your mail program)</label>" + '<textarea id="s-body" rows="13" maxlength="20000"></textarea>' +
       '<p class="small muted">The button opens the mail in your mail program, with the file attached where the ' +
@@ -819,9 +862,11 @@
       '<p class="actions"><button id="s-open" class="primary">Open the mail in my mail program</button> ' +
       '<button id="s-cancel">' + (r.opened ? "Close" : "Cancel") + "</button></p>" +
       '<div id="s-result" aria-live="polite"></div>';
+    if (r.opened) document.getElementById("s-open").disabled = true;
     document.getElementById("s-subject").value = keep ? keep.subject : r.subject;
     document.getElementById("s-body").value = keep ? keep.body : r.body;
     document.getElementById("s-anon").onchange = function () {
+      if (sendBusy || SEND.opened) { this.checked = SEND.anonymous; return; }
       prepareSend(SEND.batchIds, this.checked, { subject: document.getElementById("s-subject").value,
         body: document.getElementById("s-body").value });
     };
@@ -829,22 +874,36 @@
     document.getElementById("s-cancel").onclick = closeSend;
   }
 
-  function openMail() {
-    if (!SEND) return;
-    var b = document.getElementById("s-open"), out = document.getElementById("s-result");
-    b.disabled = true;
+  /* while an open runs, nothing in the panel can change or delete the file */
+  function setSendBusy(on) {
+    sendBusy = on;
+    ["s-open", "s-cancel", "s-anon", "s-subject", "s-body"].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.disabled = on;
+    });
+  }
+
+  /* again: the "open it again" link after a success (a second draft only when asked for) */
+  function openMail(again) {
+    if (!SEND || sendBusy || (SEND.opened && again !== true)) return;
+    var out = document.getElementById("s-result");
+    SEND.opened = true;                                        // from now on the file is never deleted by the panel
+    setSendBusy(true);
     out.innerHTML = '<p class="busy small muted">opening your mail program…</p>';
     call("own/send/open", { file: SEND.file, subject: document.getElementById("s-subject").value,
       body: document.getElementById("s-body").value }).then(function (r) {
-      SEND.opened = true;
-      b.disabled = false;
+      setSendBusy(false);
+      document.getElementById("s-open").disabled = true;      // one draft per click; "open it again" for another
       document.getElementById("s-cancel").textContent = "Close";
-      out.innerHTML = '<p class="' + (r.attached ? "small" : "warn") + '">' + esc(r.message) + "</p>" +
+      out.innerHTML = '<p class="small"><b>The mail was opened in your mail program.</b> ' +
+        '<a href="#" id="s-again">open it again</a></p>' +
+        '<p class="' + (r.attached ? "small" : "warn") + '">' + esc(r.message) + "</p>" +
         (r.attached ? "" : '<p class="small">The file: <span class="mono">' + esc(r.folder) + "</span>" +
           '<span class="mono">' + esc(sepOf(r.folder) + r.file) + "</span></p>");
+      document.getElementById("s-again").onclick = function (e) { e.preventDefault(); openMail(true); };
       loadOutbox();
     }).catch(function (e) {
-      b.disabled = false;
+      setSendBusy(false);
       out.innerHTML = '<p class="warn">' + esc(e.message) + "</p>";
     });
   }
@@ -852,6 +911,7 @@
   function sepOf(folder) { return String(folder).indexOf("\\") >= 0 ? "\\" : "/"; }
 
   function closeSend() {
+    if (sendBusy) return;
     if (SEND && !SEND.opened) dropFile(SEND.file);              // never opened in a mail: not kept
     SEND = null;
     var box = document.getElementById("sendview");
@@ -886,7 +946,10 @@
     Array.prototype.forEach.call(el.querySelectorAll("button[data-drop]"), function (btn) {
       btn.onclick = function () {
         var name = btn.getAttribute("data-drop");
-        if (SEND && SEND.file === name) SEND.opened = true;     // the panel's file: not deleted twice
+        if (SEND && SEND.file === name) {
+          if (sendBusy) return;                                 // an open of this file is on its way
+          SEND.opened = true;                                   // the panel's file: not deleted twice
+        }
         dropFile(name);
       };
     });

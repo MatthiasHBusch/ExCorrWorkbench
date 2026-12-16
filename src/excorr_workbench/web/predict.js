@@ -89,7 +89,48 @@
     loadOptions();
     loadOwn();
     refresh(true);
+    agentJoin();                                      // agent (stage 4)
   }).catch(function (e) { message(e.message, true); });
+
+  /* ---- agent (stage 4): what this page shows, and the rows an agent fills in (agent.js); nothing is predicted ----
+     state: {rows: [{name, smiles, material, medium, conc, conc_unit, temperature_C, duration_h, pH, method}],
+     models: [names]} */
+  function agentJoin() {
+    if (!EXR.agent) return;
+    var KEYS = FIELDS.map(function (f) { return f[0]; });
+    EXR.agent.page({
+      state: function () {
+        var filled = rows.filter(function (r) { return (r.smiles || "").trim(); }).length;
+        return { state: { rows: rows.map(function (r) {
+          var o = {};
+          KEYS.forEach(function (k) { if (r[k] != null && r[k] !== "") o[k] = r[k]; });
+          return o;
+        }), models: chosen },
+          words: "Predict: " + rows.length + " rows (" + filled + " with a SMILES); models " + (chosen || []).join(", ") +
+            (ready() ? " (ready)" : " (not ready yet)") +
+            (result ? "; results shown for " + (result.records || []).length + " rows" : "; no results shown") };
+      },
+      apply: function (s) {
+        var done = [], refused = EXR.agent.unknown(s, ["rows", "models"]);
+        if (s.rows && s.rows.length) {
+          rows = s.rows.slice(0, 500).map(function (r) {
+            var o = {};
+            KEYS.forEach(function (k) { if (r && r[k] != null && r[k] !== "") o[k] = String(r[k]); });
+            return normalize(o);
+          });
+          checks = []; result = null; open = {};
+          done.push("rows");
+        }
+        if (s.models && s.models.length) { chosen = s.models.map(String); done.push("models"); }
+        save();
+        renderTable();
+        renderResults();
+        if (status) renderPrep();
+        return { applied: done, refused: refused };
+      }
+    });
+  }
+  /* ---- end agent (stage 4) ---- */
 
   function message(text, bad) {
     document.getElementById("msg").innerHTML = text ? '<p class="' + (bad ? "warn" : "small muted") + '">' + esc(text) + "</p>" : "";
