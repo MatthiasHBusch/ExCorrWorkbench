@@ -614,3 +614,29 @@ def test_adding_20000_rows_takes_seconds(dataset):
     t0 = time.perf_counter()
     a = own.add(t, m, dataset.df, skip_duplicates=False, cache=cache)
     assert a["added"] == n and time.perf_counter() - t0 < 10
+
+
+def test_the_medium_family_comes_from_a_strength_header_that_names_it(dataset):
+    rows = [[BTA, "92", "Cu", "1"], ["NC(N)=S", "70", "Fe", "0.5"], ["CCO", "50", "Fe", "1"], ["CCN", "40", "Fe", ""]]
+    t = table(["SMILES", "IE", "metal", "Conc. HCl (M)"], rows)
+    m = {"isomeric_SMILES": 0, "IE": 1, "BaseMaterial": 2, "medium_conc_M": 3}
+    c = own.check(t, m, dataset.df, own_rows=own.empty())
+    assert "medium family HCl taken from the header 'Conc. HCl (M)' (3 rows)" in c["notes"]
+    assert not any(g["text"] == "no medium given" and g["count"] > 1 for g in c["messages"])
+    own.add(t, m, dataset.df)
+    assert own.samples()["medium_family"].tolist() == ["HCl", "HCl", "HCl", ""]
+    # an assigned medium column wins; a header naming two electrolytes gives nothing
+    t2 = table(["SMILES", "IE", "Conc. HCl (M)", "medium"], [[BTA, "92", "1", "0.5 M H2SO4"]])
+    m2 = {"isomeric_SMILES": 0, "IE": 1, "medium_conc_M": 2, "AggressiveComponent": 3}
+    assert own.Prepared(t2, m2, dataset.df).q["medium_family"].tolist() == ["H2SO4"]
+    assert not own.check(t2, m2, dataset.df, own_rows=own.empty())["notes"]
+    t3 = table(["SMILES", "IE", "HCl + NaCl (M)"], [[BTA, "92", "1"]])
+    assert not own.check(t3, {"isomeric_SMILES": 0, "IE": 1, "medium_conc_M": 2}, dataset.df,
+                         own_rows=own.empty())["notes"]
+
+
+def test_values_above_100_are_stored_with_a_hint(dataset):
+    t = table(["SMILES", "IE"], [[BTA, "120"], ["CCO", "50"]])
+    hints = own.check(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df, own_rows=own.empty())["hints"]
+    assert any("stored, but the models do not train on" in h and "wrong column or unit" in h for h in hints)
+    assert own.add(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df)["added"] == 2

@@ -1003,6 +1003,24 @@ class Prepared:
     cache: a dict kept with the table; harmonised rows are reused from it while the assignment of the columns that
     build_queries reads stays the same (the page checks again after every change)."""
 
+    def _family_from_header(self, cols: dict) -> None:
+        """A column of medium strength whose header names exactly one electrolyte ("Conc. HCl (M)"), with no medium
+        and no medium family column assigned: the family comes from the header (harmonize.medium_parse, the reader
+        of the medium) for the rows that have a strength; noted under how values were read."""
+        from .modeling.paper import harmonize
+        if "medium_conc_M" not in self.mapping or "AggressiveComponent" in self.mapping or \
+                "medium_family" in self.mapping:
+            return
+        header = self.table.columns[self.mapping["medium_conc_M"]]
+        fam, _, _, mixed = harmonize.medium_parse(header)
+        if fam in ("", "other") or mixed:
+            return
+        strength = cols["medium_conc_M"]
+        cols["medium_family"] = pd.Series([fam if v else "" for v in strength], dtype=object)
+        n = int(sum(1 for v in strength if v))
+        if n:
+            self.notes.append(f"medium family {fam} taken from the header {header!r} ({n} row{'s' if n != 1 else ''})")
+
     def __init__(self, table: Table, mapping: dict, release: pd.DataFrame | None, cache: dict | None = None,
                  release_key=None):
         from .modeling import predict
@@ -1018,6 +1036,7 @@ class Prepared:
                 cols[t], note = _convert(cols[t], t, table.columns[self.mapping[t]])
                 if note:
                     self.notes.append(note)
+        self._family_from_header(cols)
         header_unit = ""
         if "conc_value" in self.mapping and "conc_unit" not in self.mapping:
             unit = split_header(table.columns[self.mapping["conc_value"]])[1]
@@ -1243,8 +1262,9 @@ def _num_hints(prep: Prepared) -> list[str]:
                      "(multiply by 100 in the file first).")
     above = int(np.sum(ie > 100)) if len(ie) else 0
     if above:
-        hints.append(f"{above} value{'s' if above > 1 else ''} above 100 %: check {'them' if above > 1 else 'it'} "
-                     "(added as given; IP caps IE at 99.99 %).")
+        hints.append(f"{above} value{'s' if above > 1 else ''} above 100 %: {'they are' if above > 1 else 'it is'} "
+                     "stored, but the models do not train on such samples. A value above 100 % usually means the "
+                     "wrong column or unit: check it.")
     if "Temperatue_Celsius" in prep.cols:
         t = np.array([np.nan if (x := _num(v)) is None else x for v in prep.cols["Temperatue_Celsius"]], float)
         hot = int(np.sum(t > 200))

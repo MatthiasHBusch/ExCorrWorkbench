@@ -103,8 +103,16 @@
       var t = st.training, el = document.getElementById("o-train");
       if (!t || !el) return;
       var link = '<a href="predict.html">Predict</a>';
+      var stored = t.own_in_store != null ? t.own_in_store : (ST ? ST.samples : 0);
       if (!t.use_own) {
-        el.innerHTML = "The models of the page " + link + " do not use them now (switched off there: \"use my samples\").";
+        el.innerHTML = (stored ? "Your samples are stored, but the models of the page " + link + " do not use them " +
+          "at the moment" : "The models of the page " + link + " will not use samples you add") +
+          " (switched off there: \"use my samples\").";
+        return;
+      }
+      if (!stored) {
+        el.innerHTML = "When you add samples, the models of the page " + link + " are refitted with them (each sample " +
+          "counts " + esc(String(t.own_factor)) + " times a row of ExCorr 2.0; the switch and the weight are on that page).";
         return;
       }
       el.innerHTML = "The models of the page " + link + " are fitted on ExCorr 2.0 and your samples, each sample " +
