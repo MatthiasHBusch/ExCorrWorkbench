@@ -107,9 +107,10 @@ def prepare(args, log: pathlib.Path | None = None):
             error = str(e)
         else:
             if args.data:
-                cfg = config.load()
-                cfg["data"] = str(dataset.path)
-                config.save(cfg)
+                try:                                   # one step with the other writers of config.json
+                    config.update(lambda cfg: cfg.__setitem__("data", str(dataset.path)))
+                except config.ConfigUnavailable:       # loaded; only the note for the next start is missing
+                    pass
 
     port = free_port(args.port)
     url = f"http://127.0.0.1:{port}/"

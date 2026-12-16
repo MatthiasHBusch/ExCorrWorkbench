@@ -105,9 +105,10 @@ def use_data(app, path) -> Dataset:
     """Load a data file into the running app and remember it for the next start."""
     ds = Dataset(path)
     app.state.dataset, app.state.data_error = ds, None
-    cfg = config.load()
-    cfg["data"] = str(ds.path)
-    config.save(cfg)
+    try:                                               # one step with the other writers of config.json
+        config.update(lambda cfg: cfg.__setitem__("data", str(ds.path)))
+    except config.ConfigUnavailable:                   # loaded; only the note for the next start is missing
+        pass
     return ds
 
 
