@@ -117,10 +117,34 @@ use it through MCP.
   `predict.build_queries`, IE and IP, and its batch. A store file that another program holds is read again a few
   times and then reported (HTTP 503, nothing changed), never taken for empty; only a file that reads but does not
   parse is kept as a `*.damaged-*` copy, and the page lists such copies. Batches are listed, shown and removed; all
-  samples are exported to exactly the chosen file, .csv or .xlsx, in ExCorr 2.0 column names (to send them to the
-  authors for a later release, if one wants to).
-  API: `/api/own/state`, `/read`, `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export`
+  samples are exported to exactly the chosen file, .csv or .xlsx, in ExCorr 2.0 column names.
+- Sending to the authors (`mailer.py`): *Send to the authors…* (all samples) or *send…* (one import) shows what
+  would be attached (the usable samples, a readable structure and a value, in ExCorr 2.0 column names, with the
+  label and file name of the import, the row numbers and the messages; never the folder of the original file;
+  labels and file names can be left out) and the text of the mail, which can be edited. The attachment is written
+  as `.xlsx` into `own/outbox` (the 20 newest kept, each can be deleted). The button opens a mail to
+  `matthias.busch@tuhh.de` (`own.CONTACT_EMAIL`) in the user's own mail program: Simple MAPI on Windows (in a child
+  process), `xdg-email` elsewhere, else a `mailto:` link without the file plus the folder shown in the file manager
+  (the page then says to drag the file into the mail). The workbench sends nothing itself; the user sends the mail
+  or closes it. `EXCORR_WORKBENCH_NO_MAIL=1` switches opening off (previews).
+  API: `/api/own/state`, `/read`, `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export`,
+  `/send/prepare`, `/send/open`, `/outbox` (GET; DELETE `/outbox/{name}`)
   (`own.py`, `routes_own.py`).
+- Data view and map (`ownview.py`): the stored samples are shown among the rows of ExCorr 2.0, marked as yours,
+  with the switch "show my samples" (on by default, the same for both pages, shown only when the store holds
+  samples). Data view: a badge "yours" and a tinted row, the facet *Source block* entry "your samples", filters,
+  facets, sorting and paging over all rows; the counts of ExCorr 2.0 stay as they are and the samples are counted
+  beside them ("+ 6 of your samples"); the detail of a row gives the import's label, file, row of the file, date
+  added and messages. A sample a model cannot learn from (no readable structure, or IE above 100 %) is outside the
+  default filter. Map: the samples count in the summaries of their structure like any row; a point with samples of
+  yours has a ring in the ink colour (the fill still shows the property), and a structure only your samples hold is
+  placed by its most similar structures (as `/api/map/place` does) and marked with a diamond; hover and detail say how
+  many rows are yours. ExCorr 2.0 itself is unchanged: its counts, its file, `app.state.dataset` (which predictions,
+  training, the duplicate check, search and the MCP server read) and the files of the map hold the release alone; the
+  view is built in memory (about 0.4 s for the release with a few samples, 0.7 s with 2,000) when the store files
+  change, and positions of structures only in your samples are computed in memory. A store that cannot be read gives
+  the release alone and a notice. API: the key `own: true` of `/api/query`, `/api/map/points` and
+  `/api/map/structure` (without it every answer is the release's, unchanged), `/api/row/own:<id>`, `/api/view/own`.
 - Training sets (`training.py`): the models of the page Predict are fitted on ExCorr 2.0 followed by the usable own
   samples (readable structure and a finite IE of at most 100, others counted in `own_skipped`; a missing base metal
   or medium becomes the category `(none)`, the code a query without one gets), as the settings say:
@@ -146,6 +170,55 @@ use it through MCP.
   `/api/predict/training` `{use_own?, own_factor?}` (strict JSON types, else 422). Known limit: the GP tunes its
   hyperparameters on a subsample that takes up-weighted rows first (up to half of at most 3,000 rows). Own samples
   never enter ExCorr 2.0: the release table is only read.
+
+## Active learning
+
+- Page *Active learning* (`campaigns.py`, `routes_campaigns.py`, `web/al.*`): a campaign has a name, a goal (find
+  inhibitors, high IP, the default; or accelerators, low IP), target conditions (the fields of a row of Predict
+  without the structure, read as there, with the same "read as" line), a pool of candidates and settings. Several
+  campaigns can exist; each lives in its own folder `<data folder>/campaigns/<id>/` (`campaign.json`, `pool.parquet`,
+  `map.parquet`), written atomically after every change (the page shows "saved <time>"; the state before the last
+  change is kept as `campaign.prev.json`). A file that does not parse is kept as a `*.damaged-<time>` copy and
+  reported, never replaced; the page offers to restore the state before the last change. Deleting needs two clicks
+  and moves the folder to `campaigns/.trash/`.
+- Pool (at most 20,000 structures): a table (CSV, Excel, parquet through the reader of *Your data*; structure, and
+  optionally name and CAS; unreadable structures are listed and left out), all compounds of the training rows of
+  ExCorr 2.0, or the compounds of a filtered subset (base metal, medium family, source block, year, IP range,
+  name/SMILES; or the filters of the data view). Each candidate shows whether ExCorr 2.0 or your samples hold a
+  measurement of it under the target conditions (the duplicate rule of *Your data* without the value), with the
+  measured IP; such candidates are left out unless the switch says otherwise.
+- Ranking: the Gaussian process (mean and latent SD; default) or the paper's compact model (mean and SD over its
+  bootstrap members), trained on the training set of Predict (ExCorr 2.0 and, if switched on, your samples) plus the
+  campaign's measured results, each counting 1 to 50 (default 3) times a row of ExCorr 2.0. Strategies: exploration
+  (largest SD first), exploitation (best predicted IP first), balanced (predicted IP + k x SD, k 0 to 3, sign by the
+  goal). A batch (1 to 50, default 5) is built one pick at a time: each pick enters the training of the ranking model
+  with its predicted value as a placeholder (the GP is fitted again with its hyperparameters kept, and the candidates
+  it can reach are predicted again; with the compact model the member SD is scaled by the fall of the GP's latent SD),
+  and open proposals of earlier rounds count as placeholders too. Placeholders are never data: they are never stored
+  in your samples, never exported as measurements and never part of the training set of Predict. The ranking runs as
+  a background job with progress and can be cancelled; measured on ExCorr 2.0 (16 logical CPUs) a batch of 5 from a
+  pool of 1,000 took about 50 s with the GP (a GP fit, 17 s for the pool, 4 s per pick).
+- Results: the measured value of a proposal (IE in % or IP), of any other structure, or from a table; "not measured"
+  takes a proposal out of the placeholders; results can be corrected or removed. The history shows per round the
+  proposals with predicted and measured values and the best value so far, a chart of measured against predicted IP
+  (coloured by round) with its table, and a map of the campaign (ExCorr 2.0 in grey, tested, the current batch, the
+  rest of the pool; each layer can be switched off; positions from the layout of the page Map, structures not in it
+  placed once and kept in `map.parquet`). *Add the measured results to my data* copies them into your samples as one
+  import (label = campaign name, origin `campaign:<id>`) through the duplicate check of *Your data*; they are then
+  counted through your samples, not twice. *Export* writes the measured results as .csv or .xlsx.
+- Uncertainty check: the rows of a filtered subset of ExCorr 2.0 (at most 5,000) are held out by paper in 5 folds
+  (fewer with fewer papers; at least two papers), each predicted by the ranking model fitted on all other training
+  rows; shown are rows, papers, coverage of the 90 % interval, the mean absolute error by fifth of the uncertainty and
+  the rank correlation of uncertainty and absolute error with a 95 % bootstrap interval over papers. Stored with its
+  settings in `campaigns/checks/`.
+- API (`/api/campaigns`, the header X-ExCorr on every changing request): GET/POST `""` (list, create), GET/POST
+  `/{id}` (read, change name/goal/target/settings), POST `/{id}/delete` `{confirm: id}`, `/{id}/restore`,
+  `/{id}/target/read`, `/{id}/table` (read a chosen file), `/{id}/pool` `{source: table|excorr|subset, filters?,
+  token?, mapping?}`, GET `/{id}/pool`, POST `/{id}/measured`, `/{id}/rank` (a job), `/{id}/results`,
+  `/{id}/results/table`, `/{id}/results/{rid}` (correct), DELETE `/{id}/results/{rid}`,
+  POST `/{id}/proposals/{pid}/not-measured` `{undo?}`, `/{id}/transfer/check`, `/{id}/transfer`, `/{id}/export`,
+  GET `/{id}/map?layout=umap|pca`; GET/POST `/checks`, POST `/checks/estimate`, GET `/checks/{id}`; GET
+  `/jobs/{id}`, POST `/jobs/{id}/cancel`.
 
 ## Model core (library)
 
@@ -370,7 +443,9 @@ src/excorr_workbench/
   own.py          the page Your data: own samples read, assigned, checked for duplicates and stored apart
                   from the release (data folder, own/)
   routes_own.py   API of the page Your data (/api/own/...)
+  mailer.py       a mail with one attachment opened in the user's own mail program (MAPI, xdg-email, mailto)
   training.py     training sets: ExCorr 2.0 with or without the own samples, their weight, the set's id
+  ownview.py      the own samples in the data view and on the map: a view in memory, the release unchanged
   files.py        the operating system's file dialog (/api/files/dialog) and the paths it returned
   scale.py        the scales IP and IE (the cap at 99.99 %)
   deps.py         shared pieces of the API modules

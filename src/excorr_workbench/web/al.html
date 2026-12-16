@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ExCorr Workbench: active learning</title>
+<link rel="icon" href="excorr.ico">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="workbench.css">
+<link rel="stylesheet" href="predict.css">
+<link rel="stylesheet" href="own.css">
+<link rel="stylesheet" href="al.css">
+<script src="common.js" defer></script>
+<script src="al.js" defer></script>
+</head>
+<body class="scroll">
+<header class="top">
+  <h1>ExCorr Workbench</h1>
+  <nav id="nav"></nav>
+  <span class="grow"></span>
+  <span class="small muted">campaigns stay on this computer</span>
+</header>
+<main class="page wide" id="main">
+  <h1>Active learning</h1>
+  <section class="intro" id="intro"><p class="small muted">Loading…</p></section>
+  <div class="campbar actions" id="campbar"></div>
+  <div id="msg" aria-live="polite"></div>
+  <div id="camp" hidden>
+    <h2>Goal and target conditions</h2>
+    <div id="target"></div>
+    <h2>Pool of candidates</h2>
+    <div id="pool"></div>
+    <h2>Proposals</h2>
+    <div id="propose"></div>
+    <h2>Results</h2>
+    <div id="results"></div>
+    <h2>Map</h2>
+    <div id="map"></div>
+  </div>
+  <h2 id="check-h">Uncertainty check</h2>
+  <div id="check"></div>
+  <div id="dls" hidden></div>
+</main>
+<footer class="stamp" id="footer"></footer>
+</body>
+</html>

@@ -1,0 +1,52 @@
+/* The page "Active learning": campaign bar, sections, history, the two small charts and the map. Uses the classes
+   of own.css (intro, warnbox, mtab) and predict.css (prep, bar, actions); colours always come with a text label. */
+.campbar { margin: 10px 0 4px; }
+.campbar .saved { color: var(--muted); font-size: 12px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; }
+.panel p { margin: 4px 0; }
+.fields { display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 6px 12px; }
+.fields label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+.fields input, .fields select { font-size: 13px; color: var(--ink); }
+.readas { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.readas .lab { font-style: italic; }
+.filters-al { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 6px 12px; font-size: 12px; }
+.filters-al label { display: flex; flex-direction: column; color: var(--muted); }
+.filters-al select[multiple] { min-height: 70px; color: var(--ink); }
+.filters-al .range input { width: 70px; }
+.srcs { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.srcs button.on { font-weight: 600; }
+.colmap { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 12px; margin: 6px 0; }
+table.al { border-collapse: collapse; width: 100%; background: var(--panel); font-size: 12.5px; }
+table.al th, table.al td { border-bottom: 1px solid var(--line2); padding: 3px 6px; text-align: left; vertical-align: middle; }
+table.al th { background: #fafafa; font-weight: 600; font-size: 12px; white-space: nowrap; }
+table.al td.smi { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.al td.num, table.al th.num { text-align: right; white-space: nowrap; }
+table.al input[type=text] { width: 70px; font-size: 12px; padding: 1px 4px; }
+table.al tr.hl td { background: var(--sel); }
+.round { margin: 10px 0 16px; }
+.round h3 { font-size: 14px; margin: 0 0 4px; }
+.round .meta { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+.state { display: inline-block; padding: 0 6px; border-radius: 9px; font-size: 11px; background: var(--line2); }
+.state.open { background: var(--accent-bg); color: var(--accent); }
+.state.measured { background: var(--ok-bg); color: var(--ok); }
+.k-row { display: flex; gap: 8px; align-items: center; }
+.k-row input[type=range] { width: 160px; }
+.mean-note { font-size: 12px; color: var(--muted); margin: 4px 0; }
+.job { margin: 8px 0; font-size: 12px; }
+.charts { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; margin: 8px 0; }
+.chart { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+.chart svg { display: block; }
+.chart svg text { fill: var(--ink); font-size: 11px; font-family: inherit; }
+.chart .tbl { max-height: 300px; overflow: auto; }
+.legend-r { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 11px; margin: 2px 0 0; }
+.legend-r i, .mapleg i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 3px;
+                         vertical-align: middle; }
+.mapbox { position: relative; display: inline-block; }
+.mapbox canvas { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+.mapleg { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; align-items: center; margin: 6px 0; }
+.mapleg label { display: inline-flex; align-items: center; gap: 4px; }
+.mapleg canvas { border: 0; background: none; vertical-align: middle; }
+.maptip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line);
+          border-radius: 4px; padding: 4px 7px; font-size: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+          max-width: 320px; z-index: 5; }
+.seg button { padding: 1px 8px; font-size: 12px; }

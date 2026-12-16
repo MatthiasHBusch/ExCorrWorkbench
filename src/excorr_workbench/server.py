@@ -23,6 +23,8 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 ROUTERS = [routes_data.router, routes_map.router, routes_predict.router, routes_own.router]
+from . import routes_campaigns  # noqa: E402 - stage 3, active-learning campaigns
+ROUTERS.append(routes_campaigns.router)
 
 
 def _finite(v):

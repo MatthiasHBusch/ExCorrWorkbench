@@ -9,7 +9,8 @@ EXR.NAV = [
   ["index.html", "Data"],
   ["map.html", "Map"],
   ["predict.html", "Predict"],
-  ["own.html", "Your data"]
+  ["own.html", "Your data"],
+  ["al.html", "Active learning"]
 ];
 
 EXR.esc = function (s) {

@@ -37,7 +37,7 @@ What this version does:
 | chemical space map | one point per structure, coloured by IP (accelerators turn red; colour limits IP -1 and 2, that is IE -900 % and 99 %, by default, each can be changed or switched off), zoom, select, click for its values and sources |
 | predictions | page Predict: compounds and conditions in, a prediction with its 90 % interval and the uncertainty metrics out (distance to the measured compounds and conditions, near compounds with their values, model spread, the cross-validated error at that distance, a domain verdict); in the web app, not as an agent tool |
 | model comparison | cross-validation of models on a selection, from the command line (see the README) |
-| your data | page Your data: your own measurements from a CSV, Excel or parquet table, columns assigned to those of ExCorr 2.0, checked for duplicates, stored on this computer apart from ExCorr 2.0, and used by the models of the page Predict with a weight you choose (section below) |
+| your data | page Your data: your own measurements from a CSV, Excel or parquet table, columns assigned to those of ExCorr 2.0, checked for duplicates, stored on this computer apart from ExCorr 2.0, shown in the data view and on the map marked as yours, and used by the models of the page Predict with a weight you choose (section below) |
 
 Not in this version: pages per compound, paper, material or medium; training models of your own choice in the web app (the page Predict fits its fixed models, with your samples if you want, section below); planning of experiments in batches (active learning).
 
@@ -62,10 +62,23 @@ once per method, with one value column assigned each time.
 What is stored, and where: the samples are kept on this computer only, in the folder `own` of the workbench's data
 folder (Windows: `%LOCALAPPDATA%\ExCorrWorkbench\data\own`): `samples.parquet` (one row per sample: the columns
 as given, the same values read the way the prediction reads a query, IE and IP, and the import it came from) and
-`batches.json` (one entry per import). Nothing is sent anywhere. If another program holds the file of your samples
+`batches.json` (one entry per import). Nothing leaves this computer unless you send the mail the page prepares
+(below). If another program holds the file of your samples
 open, the page says so and changes nothing; a file that cannot be read at all is kept as a copy (`*.damaged-*`) in
 that folder, and the page shows a notice until you remove it. The samples are kept apart from ExCorr 2.0: the
 release file is never written, and the samples are not mixed into its rows or its statistics.
+
+Your samples also appear in the **data view** and on the **map**, marked as yours; the switch "show my samples"
+(in the filter column of both pages, on by default) hides them. In the data view a sample is a row among the rows of
+ExCorr 2.0 with a badge "yours" and a tinted background; the filters, the facet counts and the sorting include it,
+and the facet *Source block* lists the samples as "your samples". The counts at the top stay those of ExCorr 2.0, and
+your samples are counted beside them ("+ 6 of your samples"). Where a row of ExCorr 2.0 names its paper, a sample
+names its import (label, file, row of the file, date added, the messages of the import). A sample a model cannot
+learn from (no readable structure, or an IE above 100 %) is outside the default filter. On the map your samples count
+in the summaries of their structure (median IP and the others) like rows of ExCorr 2.0; a point with samples of
+yours gets a ring, and a structure that only your samples hold is placed at the mean position of its most similar
+structures and marked with a diamond. ExCorr 2.0 itself does not change: its file, its counts and the layout of the
+map stay the same, and the agent link (the MCP server) and the search read ExCorr 2.0 alone.
 
 The models of the page Predict use your samples (unless you switch off "use my samples" there). Their **training
 set** is then ExCorr 2.0 followed by your samples that have a readable structure and an IE of at most 100 % (a
@@ -105,9 +118,16 @@ file twice adds nothing the second time. Known limit: a compound without an InCh
 with dative bonds) is compared by its SMILES, so a different spelling of the same complex is not found as a
 duplicate.
 
-The authors of ExCorr 2.0 would be glad to receive data for a later release: *Export for sending...* writes all
-your samples as one table, which you can send to them (see the paper or the repository). The workbench sends nothing
-by itself. The export is written to the file you choose, as .csv or .xlsx; other endings are refused.
+The authors of ExCorr 2.0 would be glad to receive data for a later release. *Send to the authors...* (all your
+samples) or *send...* next to one import first shows what would be attached: your samples that have a readable
+structure and a value, in the column names of ExCorr 2.0, with the label and file name of each import, the row
+numbers in your file and how the values were read (never the folder of your files; the labels and file names can be
+left out), and the text of the mail, which you can change. The attachment is an Excel file in the folder
+`own\outbox` (the 20 newest are kept; each can be deleted on the page). The button then opens a mail to
+matthias.busch@tuhh.de in your own mail program with the file attached; you see it there and send it yourself, or
+close it. If your mail program cannot take the file that way, the mail opens without it and the folder with the
+file is shown: drag the file into the mail. The workbench sends nothing by itself. *Export...* writes all your
+samples to a file you choose, as .csv or .xlsx; other endings are refused.
 
 ## What it is good for
 

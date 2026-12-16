@@ -63,7 +63,14 @@ For a few candidates, ask the agent whether they or close analogues were measure
 
 For many candidates, the page Predict takes a CSV of SMILES with the test system and gives each a prediction with
 its uncertainty and its nearest measured analogues; read them as a ranking with wide error bars, not as a choice.
-This version does not propose batches of experiments (active learning).
+
+The page Active learning proposes batches of experiments: make a campaign with the test system as its target
+conditions and the candidates as its pool, choose exploration (largest uncertainty first), exploitation (best
+predicted value first) or a balance of the two, and propose a batch; enter the measured values as they come in, and
+they are used for the next batch. The candidates of one batch are kept apart by treating each pick as if it had been
+measured at its predicted value (a placeholder, never stored as data). Before relying on the uncertainty, run the
+uncertainty check of that page on a subset of ExCorr 2.0 close to your system: it shows whether the predicted
+uncertainty ordered the actual errors there.
 
 ## U6 What should I do next?
 

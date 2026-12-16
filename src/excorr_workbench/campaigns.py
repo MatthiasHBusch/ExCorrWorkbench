@@ -1,0 +1,1927 @@
+"""Active-learning campaigns (the page "Active learning"): a pool of candidate structures under one set of target
+conditions, ranked by a model of the workbench, proposed in batches, measured by the user and fed back into the
+training of the ranking model. Every function takes and returns plain Python objects (JSON-like), so that the routes
+(routes_campaigns.py) and later the agent tools can call them alike; each answer says what happened.
+
+A campaign
+    name, goal ("inhibitor": find high IP, the default; "accelerator": find low IP), target conditions (the fields of a
+    row of the page Predict without the structure: material, medium, conc, conc_unit, temperature_C, duration_h, pH,
+    method; read by modeling.predict.build_queries as there), a pool of candidates, settings (strategy, k, batch
+    size, ranking model, weight of the campaign's results, whether candidates measured already are left out, the map)
+    and its history: rounds with proposals, and results.
+
+Storage (folder root() = <data folder>/campaigns, never next to the release table)
+    <id>/campaign.json      the campaign (FORMAT below); written atomically (temporary file renamed) after every
+                            change; the state before the last change is kept as campaign.prev.json
+    <id>/pool.parquet       one row per candidate: key (InChIKey, else "smiles:<canonical SMILES>"), smiles, name,
+                            cas, inchikey, skeleton, order; the measured-already flag (measured_IP, measured_n,
+                            measured_where) and the last ranking (predicted_IP, predicted_sd, score, rank, ranked_round)
+    <id>/map.parquet        positions of the campaign's structures on the map (space.Layout.place), kept so that a
+                            structure is placed once
+    <id>/campaign.damaged-<time>.json, pool.damaged-<time>.parquet   a file that does not parse, kept as a copy and
+                            reported (list_campaigns, get); never replaced silently
+    .trash/<id>-<time>/     a deleted campaign (delete() moves the folder; nothing is deleted for good)
+    checks/<id>.json        a stored uncertainty check with its settings
+The list of campaigns is the folder listing.
+
+campaign.json (FORMAT 1)
+    {"format": 1, "id", "name", "goal", "created_at", "updated_at", "target": {field: text},
+     "settings": {"strategy", "k", "batch_size", "model", "weight", "skip_measured", "map": {...}},
+     "pool": {"source": "table" | "excorr" | "subset" | null, "filters", "file", "sheet", "built_at", "size",
+              "left_out": [{"row", "smiles", "reason"}], "left_out_count", "measured_from"},
+     "rounds": [{"round", "created_at", "strategy", "k", "model", "batch_size", "goal", "training", "placeholders_open",
+                 "placeholder_method", "pool_ranked", "eligible", "seconds"}],
+     "proposals": [{"id", "round", "rank", "key", "smiles", "name", "cas", "predicted_IP", "predicted_sd", "score",
+                    "strategy", "state": "open" | "measured" | "not_measured", "placeholder": bool, "result"}],
+     "results": [{"id", "key", "smiles", "name", "cas", "proposal", "round", "strategy", "score", "predicted_IP",
+                  "predicted_sd", "IE", "IP", "entered_as", "value_given", "measured_at", "changed_at", "transferred"}],
+     "next_result": int}
+    A proposal's prediction is a prediction (predicted_IP, predicted_sd), never a measured IE or IP.
+
+PLACEHOLDERS ARE NEVER DATA. An open proposal (placeholder: true) and a pick of a batch being built enter the
+training of the RANKING model with their predicted value, inside rank() only, so that one batch does not hold n
+near-identical structures; they are never written to the own-samples store, never part of an export of
+measurements and never part of the training set of the page Predict. transfer() and export() refuse them by an
+explicit check (_measurements).
+
+Training of a campaign's ranking model: the current training set of Predict (training.settings(): ExCorr 2.0 and, if
+switched on, the user's samples) plus the campaign's measured results, each counting `weight` times a row of
+ExCorr 2.0 (training.py, train_weight per row). Results moved into the user's samples (transfer) are counted through
+those samples and not again here, as long as the samples are used and the sample is still in the store. Nothing here
+changes what the page Predict uses.
+
+Ranking (RANKERS): a predicted IP (mean) and an uncertainty (SD in IP) per candidate.
+    gp       the Gaussian process (models.TanimotoGP): mean and latent SD. A placeholder is added by fitting the GP
+             again with its hyperparameters fixed (one point on each grid of its public settings: no search) on the
+             training rows plus the placeholders, and predicting again the candidates whose local set it can enter
+             (its kernel value with the candidate, at most s2 x Tanimoto, above the candidate's smallest kernel value
+             among the rows the GP conditions on); the others keep their values.
+    compact  the paper's model: mean, and SD over its bootstrap members (member_sd). Placeholders: the member SD of a
+             candidate is scaled by how much the GP's latent SD of that candidate falls when the placeholders are
+             added (latent SD with / without them); the paper's model itself is not fitted again.
+Strategies (score(); larger is better; g = +1 for inhibitors, -1 for accelerators):
+    exploration    sd
+    exploitation   g * mean
+    balanced       g * mean + k * sd
+Uncertainty check (run_check): the rows of a filtered subset of ExCorr 2.0 held out by paper group in k folds, each
+fold predicted by a ranking model fitted on all other training rows of ExCorr 2.0 (not the user's samples).
+"""
+import copy
+import datetime
+import hashlib
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import threading
+import time
+import uuid
+from collections import OrderedDict
+
+import numpy as np
+import pandas as pd
+
+from . import config, scale
+
+FORMAT = 1
+GOALS = {"inhibitor": "find inhibitors (high IP)", "accelerator": "find accelerators (low IP)"}
+STRATEGIES = {
+    "exploration": "largest uncertainty first: measures where the model knows least",
+    "exploitation": "best predicted value first: measures what the model expects to work best",
+    "balanced": "predicted value plus k times the uncertainty: good and uncertain candidates first",
+}
+MODEL_LABELS = {"gp": "Gaussian process (mean and latent SD)",
+                "compact": "the paper's model, compact LightGBM (mean and SD over its bootstrap members)"}
+TARGET_FIELDS = ["material", "medium", "conc", "conc_unit", "temperature_C", "duration_h", "pH", "method"]
+MAP_LAYERS = ("excorr", "tested", "batch", "pool")
+DEFAULT_SETTINGS = {"strategy": "balanced", "k": 1.0, "batch_size": 5, "model": "gp", "weight": 3.0,
+                    "skip_measured": True,
+                    "map": {"layers": {"excorr": True, "tested": True, "batch": True, "pool": False},
+                            "layout": "umap", "zoom": "all"}}
+K_RANGE = (0.0, 3.0)
+BATCH_RANGE = (1, 50)
+WEIGHT_RANGE = (1.0, 50.0)
+POOL_MAX = 20_000
+CHECK_MAX_ROWS = 5_000
+CHECK_K = 5
+CHECK_B = 1000
+NAME_MAX, TEXT_MAX = 120, 200
+LEFT_OUT_LIST = 50
+ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+CHUNK = 200                    # candidates per step of a prediction (progress and cancel between steps)
+# expected seconds on the development PC (16 logical CPUs), measured on ExCorr 2.0 (56,767 training rows): a fit of
+# every row, and one prediction of a row (the GP: mean, latent SD and its local set, two passes)
+FIT_S = {"gp": 12.0, "compact": 90.0}
+PREDICT_S = {"gp": 0.018, "compact": 0.002}
+GP_FIXED_FIT_S = 3.0
+_LOCK = threading.RLock()
+
+
+class CampaignError(ValueError):
+    """A request that cannot be done; the message says why, in words for the user."""
+
+
+class Damaged(CampaignError):
+    """campaign.json does not parse: it was kept as a copy; restore() goes back to the state before the last change."""
+
+
+class Busy(RuntimeError):
+    """Another job runs."""
+
+
+class Cancelled(Exception):
+    """A job was cancelled."""
+
+
+# =============================================================================================== small helpers
+def _now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _stamp() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _new_id() -> str:
+    return f"{_stamp()}-{uuid.uuid4().hex[:6]}"
+
+
+def _text(v, limit=TEXT_MAX) -> str:
+    s = "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v).strip()
+    if any(ord(ch) < 32 for ch in s):
+        s = re.sub(r"[\x00-\x1f]", " ", s)
+    return s[:limit]
+
+
+def _num(v):
+    """A number as typed ("0,5" too); None when empty; CampaignError when it is none."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if isinstance(v, bool):
+        raise CampaignError(f"not a number: {v!r}")
+    try:
+        x = float(str(v).strip().replace(",", ".").replace("−", "-"))
+    except ValueError:
+        raise CampaignError(f"not a number: {v!r}") from None
+    if not math.isfinite(x):
+        raise CampaignError(f"not a finite number: {v!r}")
+    return x
+
+
+def _f(v):
+    """A float for JSON: None for NaN or None."""
+    if v is None:
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def clean(obj):
+    from .prediction import clean as _clean
+    return _clean(obj)
+
+
+# =============================================================================================== the data
+_ROWS: dict = {}
+
+
+class Data:
+    """What a campaign reads of the data: the release table (data.Dataset: df, mask, sha256, path; read only) and its
+    training rows (modeling.rows.load, loaded once per build and kept; d may be given, e.g. the prediction service's
+    rows)."""
+
+    def __init__(self, ds, d=None):
+        self.ds = ds
+        self._d = d
+
+    @property
+    def d(self) -> pd.DataFrame:
+        if self._d is None:
+            key = getattr(self.ds, "sha256", None)
+            hit = _ROWS.get("rows")
+            if hit is not None and hit[0] == key:
+                self._d = hit[1]
+            else:
+                from .modeling import rows
+                self._d = rows.load(self.ds.path)
+                _ROWS["rows"] = (key, self._d)
+        return self._d
+
+    @property
+    def build(self) -> str:
+        return self.d.attrs.get("build", "unknown")
+
+
+# =============================================================================================== storage
+def root() -> pathlib.Path:
+    return config.data_dir() / "campaigns"
+
+
+def checks_dir() -> pathlib.Path:
+    return root() / "checks"
+
+
+def models_dir() -> pathlib.Path:
+    """The ranking models of campaign training sets (own store, so that pruning never touches Predict's files)."""
+    return config.cache_dir() / "campaigns" / "models"
+
+
+def folder(cid: str) -> pathlib.Path:
+    if not isinstance(cid, str) or not ID_RE.match(cid):
+        raise KeyError(cid)
+    return root() / cid
+
+
+def _retry(fn, what: str):
+    last = None
+    for k in range(5):
+        try:
+            return fn()
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            last = e
+            time.sleep(0.1 * (k + 1))
+    raise CampaignError(f"{what} cannot be written at the moment (open in another program?): nothing was changed "
+                        f"({type(last).__name__}).")
+
+
+def _atomic(p: pathlib.Path, write) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        write(tmp)
+        _retry(lambda: os.replace(tmp, p), p.name)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _keep_copy(p: pathlib.Path) -> str:
+    """A copy of a damaged file beside it (<stem>.damaged-<time><suffix>), unless an identical copy is there."""
+    raw = p.read_bytes()
+    for old in p.parent.glob(f"{p.stem}.damaged-*{p.suffix}"):
+        try:
+            if old.read_bytes() == raw:
+                return old.name
+        except OSError:
+            continue
+    dest = p.with_name(f"{p.stem}.damaged-{_stamp()}-{uuid.uuid4().hex[:4]}{p.suffix}")
+    shutil.copy2(p, dest)
+    return dest.name
+
+
+def _parse(raw: bytes):
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or obj.get("format") != FORMAT or not isinstance(obj.get("id"), str):
+        return None
+    return obj
+
+
+def _read(cid: str) -> dict:
+    p = folder(cid) / "campaign.json"
+    if not p.is_file():
+        raise KeyError(cid)
+    raw = _retry(p.read_bytes, p.name)
+    obj = _parse(raw)
+    if obj is None:
+        kept = _keep_copy(p)
+        prev = folder(cid) / "campaign.prev.json"
+        can = prev.is_file() and _parse(prev.read_bytes()) is not None
+        raise Damaged(f"The file of the campaign {cid} cannot be read (damaged); it was kept as {kept}. "
+                      + ("Restore the state before the last change, or delete the campaign." if can else
+                         "There is no earlier state to restore; delete the campaign or repair the file."))
+    return _normalise(obj)
+
+
+def _normalise(c: dict) -> dict:
+    """Missing keys filled in (a file of an older version of this format)."""
+    s = copy.deepcopy(DEFAULT_SETTINGS)
+    got = c.get("settings") if isinstance(c.get("settings"), dict) else {}
+    for k, v in got.items():
+        if k == "map" and isinstance(v, dict):
+            s["map"].update({kk: vv for kk, vv in v.items() if kk != "layers"})
+            if isinstance(v.get("layers"), dict):
+                s["map"]["layers"].update({kk: bool(vv) for kk, vv in v["layers"].items() if kk in MAP_LAYERS})
+        elif k in s:
+            s[k] = v
+    c["settings"] = s
+    c.setdefault("target", {})
+    c.setdefault("pool", {"source": None, "size": 0, "left_out": [], "left_out_count": 0})
+    for k in ("rounds", "proposals", "results"):
+        c.setdefault(k, [])
+    c.setdefault("next_result", len(c["results"]) + 1)
+    c.setdefault("goal", "inhibitor")
+    return c
+
+
+def _write(c: dict) -> dict:
+    """Write campaign.json atomically; the file before is kept as campaign.prev.json."""
+    p = folder(c["id"]) / "campaign.json"
+    c["updated_at"] = _now()
+    text = json.dumps(clean(c), indent=1, ensure_ascii=False)
+    with _LOCK:
+        if p.is_file():
+            raw = _retry(p.read_bytes, p.name)
+            if _parse(raw) is None:
+                _keep_copy(p)
+            else:
+                _atomic(p.with_name("campaign.prev.json"), lambda t: t.write_bytes(raw))
+        _atomic(p, lambda t: t.write_text(text, encoding="utf-8"))
+    return c
+
+
+def _update(cid: str, fn) -> dict:
+    """Read, change (fn(c) may return something to keep), write; under the lock. Returns the campaign."""
+    with _LOCK:
+        c = _read(cid)
+        fn(c)
+        return _write(c)
+
+
+def _pool_path(cid) -> pathlib.Path:
+    return folder(cid) / "pool.parquet"
+
+
+POOL_COLS = ["key", "smiles", "name", "cas", "inchikey", "skeleton", "order", "measured_IP", "measured_n",
+             "measured_where", "predicted_IP", "predicted_sd", "score", "rank", "ranked_round"]
+
+
+def _empty_pool() -> pd.DataFrame:
+    return pd.DataFrame({c: pd.Series(dtype=float if c in ("measured_IP", "predicted_IP", "predicted_sd", "score")
+                                      else "Int64" if c in ("order", "measured_n", "rank", "ranked_round") else object)
+                         for c in POOL_COLS})
+
+
+def read_pool(cid: str) -> pd.DataFrame:
+    """The pool; empty when there is none. A file that does not parse is kept as a copy (reported in the pool's
+    `damaged`) and reads as empty."""
+    p = _pool_path(cid)
+    if not p.is_file():
+        return _empty_pool()
+    try:
+        df = pd.read_parquet(p)
+    except Exception:                                     # noqa: BLE001 - pyarrow raises several types
+        kept = _keep_copy(p)
+
+        def note(c):
+            c["pool"]["damaged"] = f"The pool file could not be read and was kept as {kept}; build the pool again."
+        try:
+            _update(cid, note)
+        except CampaignError:
+            pass
+        return _empty_pool()
+    for col in POOL_COLS:
+        if col not in df.columns:
+            df[col] = _empty_pool()[col]
+    return df
+
+
+def _write_pool(cid: str, df: pd.DataFrame) -> None:
+    out = df[POOL_COLS].copy()
+    for col in ("key", "smiles", "name", "cas", "inchikey", "skeleton", "measured_where"):
+        out[col] = out[col].astype(object).where(out[col].notna(), "").astype(str)
+    for col in ("measured_IP", "predicted_IP", "predicted_sd", "score"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype(float)
+    for col in ("order", "measured_n", "rank", "ranked_round"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").astype("Int64")
+    _atomic(_pool_path(cid), lambda t: out.to_parquet(t, index=False))
+
+
+# =============================================================================================== settings, target
+def check_settings(s: dict, base: dict | None = None) -> dict:
+    """Settings checked and merged into base (default: DEFAULT_SETTINGS); CampaignError with the reason."""
+    out = copy.deepcopy(base or DEFAULT_SETTINGS)
+    if s is None:
+        return out
+    if not isinstance(s, dict):
+        raise CampaignError("The settings must be an object.")
+    for key, v in s.items():
+        if key == "strategy":
+            if v not in STRATEGIES:
+                raise CampaignError(f"The strategy must be one of {', '.join(STRATEGIES)}.")
+            out[key] = v
+        elif key == "k":
+            x = _num(v)
+            if x is None or not K_RANGE[0] <= x <= K_RANGE[1]:
+                raise CampaignError(f"k must be a number from {K_RANGE[0]:g} to {K_RANGE[1]:g}.")
+            out[key] = x
+        elif key == "batch_size":
+            x = _num(v)
+            if x is None or not float(x).is_integer() or not BATCH_RANGE[0] <= x <= BATCH_RANGE[1]:
+                raise CampaignError(f"The batch size must be a whole number from {BATCH_RANGE[0]} to {BATCH_RANGE[1]}.")
+            out[key] = int(x)
+        elif key == "model":
+            if v not in RANKERS:
+                raise CampaignError(f"The ranking model must be one of {', '.join(RANKERS)}.")
+            out[key] = v
+        elif key == "weight":
+            x = _num(v)
+            if x is None or not WEIGHT_RANGE[0] <= x <= WEIGHT_RANGE[1]:
+                raise CampaignError(f"The weight of the campaign's results must lie between {WEIGHT_RANGE[0]:g} and "
+                                    f"{WEIGHT_RANGE[1]:g} (one result counting as that many rows of ExCorr 2.0).")
+            out[key] = x
+        elif key == "skip_measured":
+            if not isinstance(v, bool):
+                raise CampaignError("skip_measured must be true or false.")
+            out[key] = v
+        elif key == "map":
+            if not isinstance(v, dict):
+                raise CampaignError("map must be an object.")
+            for mk, mv in v.items():
+                if mk == "layers":
+                    if not isinstance(mv, dict) or any(k2 not in MAP_LAYERS or not isinstance(b, bool)
+                                                       for k2, b in mv.items()):
+                        raise CampaignError(f"map.layers must map {', '.join(MAP_LAYERS)} to true or false.")
+                    out["map"]["layers"].update(mv)
+                elif mk == "layout":
+                    if mv not in ("umap", "pca"):
+                        raise CampaignError("map.layout must be umap or pca.")
+                    out["map"]["layout"] = mv
+                elif mk == "zoom":
+                    if mv not in ("all", "campaign"):
+                        raise CampaignError("map.zoom must be all or campaign.")
+                    out["map"]["zoom"] = mv
+                else:
+                    raise CampaignError(f"Unknown map setting {mk!r}.")
+        else:
+            raise CampaignError(f"Unknown setting {key!r}; the settings are {', '.join(DEFAULT_SETTINGS)}.")
+    return out
+
+
+def check_target(t) -> dict:
+    if t is None:
+        return {}
+    if not isinstance(t, dict):
+        raise CampaignError("The target conditions must be an object.")
+    bad = sorted(set(t) - set(TARGET_FIELDS))
+    if bad:
+        raise CampaignError(f"Unknown target field{'s' if len(bad) > 1 else ''} {', '.join(map(repr, bad))}; the "
+                            f"fields are {', '.join(TARGET_FIELDS)}.")
+    return {k: _text(t.get(k)) for k in TARGET_FIELDS if _text(t.get(k))}
+
+
+def target_item(c: dict, smiles: str = "") -> dict:
+    """The target conditions as an item of predict.build_queries (with a structure, if given)."""
+    it = {k: v for k, v in (c.get("target") or {}).items() if k in TARGET_FIELDS and v}
+    if smiles:
+        it["smiles"] = smiles
+    return it
+
+
+def read_target(c: dict, d: pd.DataFrame | None = None) -> dict:
+    """What predict.check reads from the target conditions (the "read as" line of the page), without a structure."""
+    from . import materials
+    from .modeling import predict
+    res = predict.check([target_item(c)], d, materials.lookup())
+    rec = res["records"][0] if res["records"] else {}
+    rec["messages"] = [m for m in rec.get("messages", []) if not m.startswith("no SMILES")]
+    return clean(rec)
+
+
+# =============================================================================================== create, list, delete
+def create(name: str, goal: str = "inhibitor", target=None, settings=None) -> dict:
+    name = _text(name, NAME_MAX)
+    if not name:
+        raise CampaignError("Give the campaign a name.")
+    if goal not in GOALS:
+        raise CampaignError(f"The goal must be one of {', '.join(GOALS)}.")
+    c = _normalise({"format": FORMAT, "id": _new_id(), "name": name, "goal": goal, "created_at": _now(),
+                    "target": check_target(target), "settings": check_settings(settings)})
+    with _LOCK:
+        folder(c["id"]).mkdir(parents=True, exist_ok=False)
+        _write(c)
+    return view(c)
+
+
+def list_campaigns() -> dict:
+    """{"folder", "campaigns": [summary, newest change first], "damaged": [{"id", "error", "restorable"}]}."""
+    out, bad = [], []
+    r = root()
+    for p in sorted(r.iterdir()) if r.is_dir() else []:
+        if not p.is_dir() or not ID_RE.match(p.name):
+            continue
+        try:
+            c = _read(p.name)
+        except KeyError:
+            continue
+        except Damaged as e:
+            prev = p / "campaign.prev.json"
+            bad.append({"id": p.name, "error": str(e),
+                        "restorable": prev.is_file() and _parse(prev.read_bytes()) is not None})
+            continue
+        out.append(summary(c))
+    out.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
+    return {"folder": str(r), "campaigns": out, "damaged": bad, "trash": str(r / ".trash")}
+
+
+def summary(c: dict) -> dict:
+    res = c["results"]
+    return {"id": c["id"], "name": c["name"], "goal": c["goal"], "created_at": c.get("created_at"),
+            "updated_at": c.get("updated_at"), "rounds": len(c["rounds"]), "results": len(res),
+            "open": sum(1 for p in c["proposals"] if p.get("state") == "open"),
+            "pool": int((c.get("pool") or {}).get("size") or 0), "best": _best(c, res)}
+
+
+def delete(cid: str) -> dict:
+    """Move the campaign's folder to <campaigns>/.trash/<id>-<time>/ (nothing is deleted for good)."""
+    src = folder(cid)
+    if not src.is_dir():
+        raise KeyError(cid)
+    dest = root() / ".trash" / f"{cid}-{_stamp()}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK:
+        _retry(lambda: os.replace(src, dest), "The campaign's folder")
+    _QCACHE.clear()
+    return {"moved_to": str(dest), "message": f"The campaign was moved to {dest}; delete that folder yourself to "
+                                              "remove it for good."}
+
+
+def restore(cid: str) -> dict:
+    """Go back to the state before the last change (campaign.prev.json); the damaged file is kept as a copy."""
+    p = folder(cid) / "campaign.json"
+    prev = p.with_name("campaign.prev.json")
+    if not prev.is_file() or _parse(prev.read_bytes()) is None:
+        raise CampaignError("There is no earlier state of this campaign to restore.")
+    with _LOCK:
+        if p.is_file() and _parse(p.read_bytes()) is None:
+            _keep_copy(p)
+        raw = prev.read_bytes()
+        _atomic(p, lambda t: t.write_bytes(raw))
+    return view(_read(cid))
+
+
+def get(cid: str) -> dict:
+    return view(_read(cid))
+
+
+def update(cid: str, name=None, goal=None, target=None, settings=None, data: Data | None = None) -> dict:
+    """Change name, goal, target conditions or settings (None: keep). A change of the target conditions marks the
+    measured-already flags of the pool again (with data; else at the next ranking)."""
+    changed_target = []
+
+    def fn(c):
+        if name is not None:
+            n = _text(name, NAME_MAX)
+            if not n:
+                raise CampaignError("Give the campaign a name.")
+            c["name"] = n
+        if goal is not None:
+            if goal not in GOALS:
+                raise CampaignError(f"The goal must be one of {', '.join(GOALS)}.")
+            c["goal"] = goal
+        if target is not None:
+            t = check_target(target)
+            if t != c["target"]:
+                c["target"] = t
+                changed_target.append(True)
+        if settings is not None:
+            c["settings"] = check_settings(settings, c["settings"])
+    c = _update(cid, fn)
+    if changed_target and data is not None and c["pool"].get("size"):
+        refresh_measured(cid, data)
+        c = _read(cid)
+    return view(c)
+
+
+# =============================================================================================== the pool
+def _mol(smiles: str) -> dict:
+    from . import chem
+    from .modeling import predict
+    if not smiles:
+        return {"ok": False, "reason": "no structure"}
+    prob = chem.size_problem(smiles)
+    if prob:
+        return {"ok": False, "reason": prob}
+    info = predict.mol_info(smiles)
+    if not info["canonical_SMILES"]:
+        return {"ok": False, "reason": "structure not readable"}
+    key = info["inchikey"] or "smiles:" + info["canonical_SMILES"]
+    return {"ok": True, "key": key, "canonical": info["canonical_SMILES"], "inchikey": info["inchikey"],
+            "skeleton": info["inchikey_skeleton"]}
+
+
+def _pool_frame(recs: list[dict]) -> pd.DataFrame:
+    df = pd.DataFrame(recs, columns=["key", "smiles", "name", "cas", "inchikey", "skeleton"])
+    df = df.drop_duplicates("key", keep="first").reset_index(drop=True)
+    df["order"] = np.arange(len(df))
+    for col in POOL_COLS:
+        if col not in df.columns:
+            df[col] = _empty_pool()[col]
+    return df
+
+
+def pool_from_excorr(data: Data, filters: dict | None = None) -> tuple[pd.DataFrame, dict]:
+    """Candidates: the distinct structures of the training rows of ExCorr 2.0 (filters None), or of the rows of the
+    release table that a filter of the data view selects (data.Dataset.mask; filters {} selects every row)."""
+    if filters is None:
+        src = data.d
+        info = {"source": "excorr", "filters": None}
+    else:
+        m = data.ds.mask(filters)
+        src = data.ds.df[m]
+        info = {"source": "subset", "filters": filters}
+    smi = src["isomeric_SMILES"].astype(object).where(src["isomeric_SMILES"].notna(), "").astype(str)
+    names = src["IUPAC"].astype(object).where(src["IUPAC"].notna(), "").astype(str) if "IUPAC" in src.columns else \
+        pd.Series("", index=src.index)
+    t = pd.DataFrame({"smiles": smi.to_numpy(), "name": names.to_numpy()})
+    t = t[t.smiles != ""]
+    # the most common name of each structure
+    named = t[t.name != ""].groupby(["smiles", "name"]).size().reset_index(name="n") \
+        .sort_values(["smiles", "n"], ascending=[True, False]).drop_duplicates("smiles").set_index("smiles")["name"]
+    uniq = list(dict.fromkeys(t.smiles.tolist()))
+    if len(uniq) > POOL_MAX:
+        raise CampaignError(f"The selection holds {len(uniq):,} structures; a pool holds at most {POOL_MAX:,}. "
+                            "Narrow the filter.")
+    if not uniq:
+        raise CampaignError("The selection holds no structure.")
+    ik = src["inchikey"].astype(str) if "inchikey" in src.columns else None
+    known = dict(zip(smi.to_numpy(), ik.to_numpy())) if ik is not None else {}
+    sk = src["inchikey_skeleton"].astype(str) if "inchikey_skeleton" in src.columns else None
+    skel = dict(zip(smi.to_numpy(), sk.to_numpy())) if sk is not None else {}
+    recs, left = [], []
+    for s in uniq:
+        k = known.get(s, "")
+        if k and k not in ("nan", "None") and skel.get(s, "") not in ("", "nan", "None"):
+            recs.append({"key": k, "smiles": s, "name": named.get(s, ""), "cas": "", "inchikey": k,
+                         "skeleton": skel[s]})
+            continue
+        m = _mol(s)
+        if not m["ok"]:
+            left.append({"row": None, "smiles": s, "reason": m["reason"]})
+            continue
+        recs.append({"key": m["key"], "smiles": s, "name": named.get(s, ""), "cas": "", "inchikey": m["inchikey"],
+                     "skeleton": m["skeleton"]})
+    return _pool_frame(recs), {**info, "left_out": left}
+
+
+def pool_mapping_targets() -> list[dict]:
+    return [{"key": "isomeric_SMILES", "label": "SMILES", "required": True},
+            {"key": "IUPAC", "label": "name", "required": False},
+            {"key": "CAS", "label": "CAS", "required": False}]
+
+
+def propose_mapping(table, release=None, value=False) -> dict:
+    """The columns of a table for a pool (structure, name, CAS) or for results (and the value), from own.propose."""
+    from . import own
+    prop = own.propose(table, release)["mapping"]
+    keep = ["isomeric_SMILES", "IUPAC", "CAS"] + (["IE"] if value else [])
+    return {k: prop[k] for k in keep if k in prop}
+
+
+def _table_column(table, mapping: dict, key: str):
+    j = mapping.get(key)
+    if j is None or j == "":
+        return None
+    try:
+        j = int(j)
+    except (TypeError, ValueError):
+        raise CampaignError(f"The column for {key} is not a column position.") from None
+    if not 0 <= j < len(table.columns):
+        raise CampaignError(f"The file has no column {j + 1}.")
+    return table.frame[j].astype(str).tolist()
+
+
+def pool_from_table(table, mapping: dict) -> tuple[pd.DataFrame, dict]:
+    """Candidates from a table read by own.read_table: the structure column (required), optionally name and CAS.
+    Unreadable structures are listed and left out."""
+    smi = _table_column(table, mapping, "isomeric_SMILES")
+    if smi is None:
+        raise CampaignError("Assign the column with the structures (SMILES).")
+    names = _table_column(table, mapping, "IUPAC") or [""] * len(smi)
+    cas = _table_column(table, mapping, "CAS") or [""] * len(smi)
+    recs, left = [], []
+    for line, s, n, k in zip(table.lines, smi, names, cas):
+        s = s.strip()
+        if not s:
+            continue
+        m = _mol(s)
+        if not m["ok"]:
+            left.append({"row": line, "smiles": s[:200], "reason": m["reason"]})
+            continue
+        recs.append({"key": m["key"], "smiles": s, "name": _text(n), "cas": _text(k, 40), "inchikey": m["inchikey"],
+                     "skeleton": m["skeleton"]})
+    df = _pool_frame(recs)
+    if len(df) > POOL_MAX:
+        raise CampaignError(f"The table holds {len(df):,} structures; a pool holds at most {POOL_MAX:,}.")
+    if not len(df):
+        raise CampaignError("No readable structure in the table.")
+    return df, {"source": "table", "filters": None, "file": table.file, "sheet": table.sheet, "left_out": left}
+
+
+def set_pool(cid: str, data: Data, source: str, filters: dict | None = None, table=None, mapping=None) -> dict:
+    """Build the pool from one of three sources (table, excorr, subset), mark which candidates are measured already
+    under the target conditions, and store it (replacing the pool before; the history keeps its structures)."""
+    c = _read(cid)
+    if source == "table":
+        if table is None:
+            raise CampaignError("Load a table first.")
+        df, info = pool_from_table(table, mapping or {})
+    elif source == "excorr":
+        df, info = pool_from_excorr(data, None)
+    elif source == "subset":
+        from .data import FilterError
+        try:
+            df, info = pool_from_excorr(data, filters or {})
+        except FilterError as e:
+            raise CampaignError(f"Filter: {e}.") from None
+    else:
+        raise CampaignError("The source of the pool must be table, excorr or subset.")
+    df = _flags(c, df, data)
+    _write_pool(cid, df)
+    left = info.pop("left_out")
+
+    def fn(c):
+        c["pool"] = {**info, "built_at": _now(), "size": int(len(df)), "left_out": left[:LEFT_OUT_LIST],
+                     "left_out_count": len(left), "measured_from": _now()}
+    c = _update(cid, fn)
+    n_meas = int(df["measured_IP"].notna().sum())
+    return {"campaign": view(c), "message": f"The pool holds {len(df):,} structure{'s' if len(df) != 1 else ''}"
+            f"{f'; {len(left):,} left out (structure not readable)' if left else ''}; {n_meas:,} measured already "
+            "under the target conditions."}
+
+
+def pool_page(cid: str, offset: int = 0, limit: int = 50, sort: str = "rank") -> dict:
+    df = read_pool(cid)
+    c = _read(cid)
+    df = _with_state(c, df)
+    if sort == "rank" and df["rank"].notna().any():
+        df = df.sort_values(["rank", "order"], na_position="last", kind="stable")
+    elif sort == "measured":
+        df = df.sort_values(["measured_IP", "order"], ascending=[c["goal"] == "accelerator", True],
+                            na_position="last", kind="stable")
+    else:
+        df = df.sort_values("order", kind="stable")
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    part = df.iloc[offset:offset + limit]
+    cols = ["key", "smiles", "name", "cas", "measured_IP", "measured_n", "measured_where", "predicted_IP",
+            "predicted_sd", "score", "rank", "ranked_round", "state"]
+    rows = [{k: _plain(r[k]) for k in cols} for r in part.to_dict("records")]
+    return clean({"total": int(len(df)), "offset": offset, "limit": limit, "rows": rows,
+                  "measured": int(df["measured_IP"].notna().sum())})
+
+
+def _plain(v):
+    if v is None or v is pd.NA:
+        return None
+    if isinstance(v, (float, np.floating)):
+        return None if not np.isfinite(v) else float(v)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    return v
+
+
+def _with_state(c: dict, df: pd.DataFrame) -> pd.DataFrame:
+    """The pool with the column state: "measured" (a result), "proposed" (an open proposal), "not measured" (marked
+    so), "" (none)."""
+    st = {}
+    for p in c["proposals"]:
+        if p["state"] == "open":
+            st[p["key"]] = "proposed"
+        elif p["state"] == "not_measured":
+            st.setdefault(p["key"], "not measured")
+    for r in c["results"]:
+        st[r["key"]] = "measured"
+    df = df.copy()
+    df["state"] = [st.get(k, "") for k in df["key"].astype(str)]
+    return df
+
+
+# ---------------------------------------------------------------------------------------- query rows and flags
+_QCACHE: OrderedDict = OrderedDict()
+
+
+def queries(c: dict, df: pd.DataFrame, d: pd.DataFrame, progress=None) -> pd.DataFrame:
+    """The query rows (predict.build_queries) of the candidates under the target conditions, one per pool row; kept
+    in memory for the last few (campaign, target, pool, build)."""
+    from . import materials
+    from .modeling import predict
+    key = (c["id"], json.dumps(c["target"], sort_keys=True), hashlib.sha256("\n".join(df["key"]).encode()).hexdigest(),
+           d.attrs.get("build"), json.dumps(materials.lookup(), sort_keys=True, default=str))
+    hit = _QCACHE.get(key)
+    if hit is not None:
+        _QCACHE.move_to_end(key)
+        return hit
+    parts = []
+    mats = materials.lookup()
+    items = [target_item(c, s) for s in df["smiles"]]
+    for a in range(0, max(len(items), 1), 500):
+        if progress:
+            progress(a / max(len(items), 1), f"reading the candidates under the target conditions ({a:,} of "
+                                             f"{len(items):,})")
+        if items[a:a + 500]:
+            parts.append(predict.build_queries(items[a:a + 500], d, mats)[0])
+    q = pd.concat(parts, ignore_index=True) if parts else predict.build_queries([], d)[0]
+    q.attrs.pop("material_kind", None)
+    q.attrs["build"] = d.attrs.get("build", "unknown")
+    _QCACHE[key] = q
+    while len(_QCACHE) > 3:
+        _QCACHE.popitem(last=False)
+    return q
+
+
+def _measured_index(data: Data) -> tuple[dict, dict]:
+    """dup key -> IE values in ExCorr 2.0 (the release table) and in the user's samples."""
+    from . import own
+    rel = {k: [v for _, v in items] for k, items in own.release_index(data.ds.df).items()}
+    mine: dict = {}
+    s = own.samples()
+    if len(s):
+        for k, v in zip(own.dup_keys(s), pd.to_numeric(s["IE"], errors="coerce").to_numpy(float)):
+            if k:
+                mine.setdefault(k, []).append(float(v))
+    return rel, mine
+
+
+def _flags(c: dict, df: pd.DataFrame, data: Data, q: pd.DataFrame | None = None) -> pd.DataFrame:
+    """measured_IP (mean IP of the values found), measured_n and measured_where ("ExCorr 2.0", "your samples" or
+    both) of each candidate: rows of ExCorr 2.0 or of the user's samples with the same duplicate key as the candidate
+    under the target conditions (own.dup_keys: compound, metal, medium and molarity, concentration, temperature, time,
+    method; the value is not compared)."""
+    from . import own
+    df = df.copy()
+    if not len(df):
+        return df
+    q = queries(c, df, data.d) if q is None else q
+    keys = own.dup_keys(q)
+    rel, mine = _measured_index(data)
+    ip, n, where = [], [], []
+    for k in keys:
+        a, b = (rel.get(k, []) if k else []), (mine.get(k, []) if k else [])
+        vals = [x for x in a + b if np.isfinite(x)]
+        ip.append(float(np.mean(scale.ip_of(np.array(vals)))) if vals else np.nan)
+        n.append(len(a) + len(b) if (a or b) else pd.NA)
+        where.append(" and ".join(w for w, x in (("ExCorr 2.0", a), ("your samples", b)) if x))
+    df["measured_IP"] = ip
+    df["measured_n"] = pd.array(n, dtype="Int64")
+    df["measured_where"] = where
+    return df
+
+
+def refresh_measured(cid: str, data: Data) -> dict:
+    c = _read(cid)
+    df = _flags(c, read_pool(cid), data)
+    _write_pool(cid, df)
+    _update(cid, lambda c: c["pool"].update(measured_from=_now()))
+    return {"measured": int(df["measured_IP"].notna().sum())}
+
+
+# =============================================================================================== results
+def _value(value, scale_: str) -> tuple[float, float]:
+    """(IE, IP) of a value given as IE in percent or as IP."""
+    x = _num(value)
+    if x is None:
+        raise CampaignError("Give the measured value.")
+    if scale_ == "IE":
+        if x > 100:
+            raise CampaignError(f"IE {x:g} % is above 100 %: no inhibition efficiency. Check the value or its scale.")
+        return x, float(scale.ip_of(x))
+    if scale_ == "IP":
+        if x > scale.IP_CAP + 1e-9:
+            raise CampaignError(f"IP {x:g} is above {scale.IP_CAP:g} (IE 99.99 %), the largest IP the data use.")
+        return float(scale.ie_of(x)), x
+    raise CampaignError("The scale of the value must be IE or IP.")
+
+
+def _find_proposal(c, pid):
+    for p in c["proposals"]:
+        if p["id"] == pid:
+            return p
+    raise CampaignError(f"No proposal {pid!r} in this campaign.")
+
+
+def _find_result(c, rid):
+    for r in c["results"]:
+        if r["id"] == rid:
+            return r
+    raise CampaignError(f"No result {rid!r} in this campaign.")
+
+
+def add_result(cid: str, value, scale_: str = "IE", proposal: str | None = None, smiles: str | None = None,
+               name: str | None = None, cas: str | None = None) -> dict:
+    """Enter the measured value of a proposal (proposal id) or of any structure (smiles: from the pool or new; an
+    open proposal of the same structure is taken as measured). Saved at once."""
+    ie, ip = _value(value, scale_)
+    out = {}
+
+    def fn(c):
+        p = None
+        if proposal:
+            p = _find_proposal(c, proposal)
+            if p["state"] == "measured":
+                raise CampaignError(f"The proposal {p['id']} has a result already; correct that result instead.")
+            key, smi, nm, cs = p["key"], p["smiles"], p.get("name", ""), p.get("cas", "")
+        else:
+            m = _mol(_text(smiles, 2000))
+            if not m["ok"]:
+                raise CampaignError(f"The structure cannot be used: {m['reason']}.")
+            key, smi = m["key"], _text(smiles, 2000)
+            nm, cs = _text(name), _text(cas, 40)
+            pool = read_pool(cid)
+            hit = pool[pool["key"] == key]
+            if len(hit):
+                nm = nm or str(hit["name"].iloc[0])
+                cs = cs or str(hit["cas"].iloc[0])
+            p = next((x for x in reversed(c["proposals"]) if x["key"] == key and x["state"] == "open"), None)
+        rid = f"r{c['next_result']}"
+        c["next_result"] += 1
+        r = {"id": rid, "key": key, "smiles": smi, "name": nm or "", "cas": cs or "",
+             "proposal": p["id"] if p else None, "round": p["round"] if p else len(c["rounds"]),
+             "strategy": p.get("strategy") if p else None, "score": p.get("score") if p else None,
+             "predicted_IP": p.get("predicted_IP") if p else None, "predicted_sd": p.get("predicted_sd") if p else None,
+             "IE": ie, "IP": ip, "entered_as": scale_, "value_given": _text(value, 40), "measured_at": _now(),
+             "changed_at": None, "transferred": None}
+        if p is not None:
+            p.update(state="measured", placeholder=False, result=rid)
+        c["results"].append(r)
+        out["result"] = r
+    c = _update(cid, fn)
+    return {"result": out["result"], "campaign": view(c), "message": "Result saved."}
+
+
+def edit_result(cid: str, rid: str, value, scale_: str = "IE") -> dict:
+    ie, ip = _value(value, scale_)
+    note = {}
+
+    def fn(c):
+        r = _find_result(c, rid)
+        if r.get("transferred") and r["transferred"].get("own_id"):
+            note["t"] = (" It was added to your data before; the copy there keeps the old value (remove that batch on "
+                         "the page Your data and add the results again).")
+        r.update(IE=ie, IP=ip, entered_as=scale_, value_given=_text(value, 40), changed_at=_now())
+    c = _update(cid, fn)
+    return {"campaign": view(c), "message": "Result corrected." + note.get("t", "")}
+
+
+def remove_result(cid: str, rid: str) -> dict:
+    """Remove a result; its proposal (if any) is open again (a placeholder until measured or marked)."""
+    def fn(c):
+        r = _find_result(c, rid)
+        c["results"] = [x for x in c["results"] if x["id"] != rid]
+        if r.get("proposal"):
+            for p in c["proposals"]:
+                if p["id"] == r["proposal"]:
+                    p.update(state="open", placeholder=True, result=None)
+    c = _update(cid, fn)
+    return {"campaign": view(c), "message": "Result removed."}
+
+
+def mark_not_measured(cid: str, pid: str, undo: bool = False) -> dict:
+    """A proposal that will not be measured leaves the placeholders (undo: open again). It is not proposed again
+    while so marked."""
+    def fn(c):
+        p = _find_proposal(c, pid)
+        if p["state"] == "measured":
+            raise CampaignError(f"The proposal {pid} has a result; remove the result first.")
+        if undo:
+            p.update(state="open", placeholder=True)
+        else:
+            p.update(state="not_measured", placeholder=False)
+    c = _update(cid, fn)
+    return {"campaign": view(c), "message": "Marked as open again." if undo else "Marked as not measured."}
+
+
+def results_from_table(cid: str, table, mapping: dict, scale_: str = "IE") -> dict:
+    """Results from a table (own.read_table): structure and value columns (mapping keys isomeric_SMILES, IE (the value
+    column, read in the scale given), IUPAC, CAS). Each usable row is entered as add_result does; rows that cannot be
+    used are listed."""
+    from . import own
+    smi = _table_column(table, mapping, "isomeric_SMILES")
+    val = _table_column(table, mapping, "IE")
+    if smi is None or val is None:
+        raise CampaignError("Assign the structure column and the value column.")
+    names = _table_column(table, mapping, "IUPAC") or [""] * len(smi)
+    cas = _table_column(table, mapping, "CAS") or [""] * len(smi)
+    added, refused = 0, []
+    for line, s, v, n, k in zip(table.lines, smi, val, names, cas):
+        if not s.strip() and not v.strip():
+            continue
+        x = own._num(v) if v.strip() else None
+        try:
+            if x is None:
+                raise CampaignError("no value" if not v.strip() else f"not a number: {v!r}")
+            add_result(cid, x, scale_, smiles=s.strip(), name=n, cas=k)
+            added += 1
+        except CampaignError as e:
+            refused.append({"row": line, "reason": str(e)})
+    msg = f"{added} result{'s' if added != 1 else ''} saved" + (f"; {len(refused)} row{'s' if len(refused) != 1 else ''}"
+                                                                 " not used" if refused else "") + "."
+    return {"added": added, "refused": refused[:LEFT_OUT_LIST], "refused_count": len(refused), "message": msg,
+            "campaign": get(cid)}
+
+
+# ---------------------------------------------------------------------------------------- measurements out
+def _measurements(c: dict, ids=None) -> list[dict]:
+    """The measured results to transfer or export: never a placeholder, never an open proposal. ids: result ids
+    (default: every result); an id of a proposal or of anything carrying placeholder: true is refused (explicit
+    check, CampaignError)."""
+    by_id = {r["id"]: r for r in c["results"]}
+    props = {p["id"]: p for p in c["proposals"]}
+    pick = list(by_id) if ids is None else list(ids)
+    out = []
+    for i in pick:
+        if i in props and i not in by_id:
+            p = props[i]
+            raise CampaignError(f"{i} is a proposal{' (a placeholder: its value is a prediction)' if p.get('placeholder') else ''}, "
+                                "not a measured result: it is never added to your data or exported as a measurement.")
+        r = by_id.get(i)
+        if r is None:
+            raise CampaignError(f"No result {i!r} in this campaign.")
+        out.append(r)
+    for r in out:
+        if r.get("placeholder") or _f(r.get("IE")) is None:
+            raise CampaignError(f"{r.get('id')} is a placeholder or has no measured value: it is never added to your "
+                                "data or exported as a measurement.")
+    return out
+
+
+def _transfer_table(c: dict, rs: list[dict], d: pd.DataFrame | None):
+    """The results as a table of own.py (columns of ExCorr 2.0) with the target conditions; lines = 1..n."""
+    from . import materials, own
+    from .modeling import predict
+    voc = predict.vocabulary(d) if d is not None else None
+    it, _, _ = predict.resolve_material(target_item(c), voc, materials.lookup())
+    cols = {"isomeric_SMILES": [r["smiles"] for r in rs], "IUPAC": [r.get("name", "") for r in rs],
+            "CAS": [r.get("cas", "") for r in rs], "IE": [repr(float(r["IE"])) for r in rs]}
+    fixed = {"BaseMaterial": it.get("metal", ""), "Alloy": it.get("alloy", ""),
+             "material_composition": it.get("material_composition", ""), "AggressiveComponent": it.get("medium", ""),
+             "conc_value": it.get("conc", ""), "conc_unit": it.get("conc_unit", ""),
+             "Temperatue_Celsius": it.get("temperature_C", ""), "duration_h": it.get("duration_h", ""),
+             "pH": it.get("pH", ""), "Method": it.get("method", ""),
+             "other_condition": f"active-learning campaign {c['name']}"}
+    for k, v in fixed.items():
+        if str(v).strip():
+            cols[k] = [str(v)] * len(rs)
+    names = list(cols)
+    frame = pd.DataFrame({j: [str(x) for x in cols[k]] for j, k in enumerate(names)}, dtype=object)
+    table = own.Table(names, frame, list(range(1, len(rs) + 1)), file=f"campaign {c['name']}")
+    mapping = {k: j for j, k in enumerate(names)}
+    return table, mapping
+
+
+def _to_transfer(c: dict, ids=None) -> list[dict]:
+    return [r for r in _measurements(c, ids) if not (r.get("transferred") or {}).get("own_id")]
+
+
+def transfer_check(cid: str, data: Data) -> dict:
+    """What "add the measured results to my data" would add (own.check: duplicates, repeats, messages), without
+    writing."""
+    from . import own
+    c = _read(cid)
+    rs = _to_transfer(c)
+    if not rs:
+        return {"rows": 0, "results": [], "message": "No measured result that is not in your data already."}
+    table, mapping = _transfer_table(c, rs, data.d)
+    res = own.check(table, mapping, data.ds.df, release_key=getattr(data.ds, "sha256", None))
+    return clean({**res, "results": [r["id"] for r in rs]})
+
+
+def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True) -> dict:
+    """Copy the measured results (never placeholders, never open proposals) into the own-samples store as one import
+    (label = campaign name, origin "campaign:<id>") through own.add with its duplicate check. The results added, and
+    those that duplicate one of your samples, are marked (transferred.own_id) and from then on counted through your
+    samples, not again in the campaign's training. A duplicate of a row of ExCorr 2.0 stays in the campaign."""
+    from . import own
+    c = _read(cid)
+    rs = _to_transfer(c, ids)
+    if not rs:
+        raise CampaignError("No measured result to add: every result is in your data already, or there is none.")
+    table, mapping = _transfer_table(c, rs, data.d)
+    prep = own.Prepared(table, mapping, data.ds.df)
+    with own._LOCK:
+        dups = own._duplicates(prep, data.ds.df, own.samples())
+        res = own.add(table, mapping, data.ds.df, skip_duplicates=skip_duplicates, label=c["name"],
+                      origin=f"campaign:{cid}", release_key=getattr(data.ds, "sha256", None))
+    bid = (res.get("batch") or {}).get("id")
+    added = set(res.get("added_rows") or [])
+    marks = {}
+    now = _now()
+    for i, r in enumerate(rs):
+        line = i + 1
+        if line in added:
+            marks[r["id"]] = {"own_id": f"{bid}:{line}", "batch": bid, "at": now}
+            continue
+        d = dups.get(i)
+        if d and d[0] == "duplicate":
+            kind, m = d[1], d[2]
+            if kind == "own":
+                marks[r["id"]] = {"own_id": m["own_id"], "batch": m["batch"], "at": now, "duplicate": "your samples"}
+            elif kind == "file":
+                j = m["row"] - 1
+                if rs[j]["id"] in marks and line - 1 != j:
+                    marks[r["id"]] = {**marks[rs[j]["id"]], "duplicate": f"result {rs[j]['id']}"}
+            else:
+                marks[r["id"]] = {"own_id": None, "at": now, "duplicate": f"ExCorr 2.0 {m['sample_id']}"}
+
+    def fn(c2):
+        for r in c2["results"]:
+            if r["id"] in marks:
+                r["transferred"] = marks[r["id"]]
+    c = _update(cid, fn)
+    return clean({**res, "marked": marks, "campaign": view(c)})
+
+
+EXPORT_COLS = ["campaign", "result", "round", "proposal", "smiles", "name", "cas", "IE", "IP", "entered_as",
+               "measured_at", "strategy", "score_at_proposal", "predicted_IP_at_proposal", "predicted_sd_at_proposal",
+               "in_your_data"] + [f"target_{k}" for k in TARGET_FIELDS]
+
+
+def export(cid: str, path, ids=None) -> pathlib.Path:
+    """The measured results (never placeholders) as .csv or .xlsx, to exactly this path; text cells a spreadsheet would
+    run as a formula get a leading '."""
+    from .prediction import _no_formula
+    c = _read(cid)
+    p = pathlib.Path(str(path).strip().strip('"'))
+    if not p.is_absolute():
+        raise CampaignError("Give the full path of the file (choose it in the dialog).")
+    if p.suffix.lower() not in (".csv", ".xlsx"):
+        raise CampaignError("The export is written as .csv or .xlsx: nothing was written.")
+    rs = _measurements(c, ids)
+    if not rs:
+        raise CampaignError("There are no measured results to export yet.")
+    rows = []
+    for r in rs:
+        row = {"campaign": c["name"], "result": r["id"], "round": r.get("round"), "proposal": r.get("proposal"),
+               "smiles": r["smiles"], "name": r.get("name"), "cas": r.get("cas"), "IE": r["IE"], "IP": r["IP"],
+               "entered_as": r.get("entered_as"), "measured_at": r.get("measured_at"), "strategy": r.get("strategy"),
+               "score_at_proposal": r.get("score"), "predicted_IP_at_proposal": r.get("predicted_IP"),
+               "predicted_sd_at_proposal": r.get("predicted_sd"),
+               "in_your_data": (r.get("transferred") or {}).get("own_id") or ""}
+        for k in TARGET_FIELDS:
+            row[f"target_{k}"] = c["target"].get(k, "")
+        rows.append(row)
+    df = pd.DataFrame(rows, columns=EXPORT_COLS)
+    for col in df.columns:
+        if df[col].dtype == object or pd.api.types.is_string_dtype(df[col]):
+            df[col] = df[col].map(_no_formula)
+    if p.suffix.lower() == ".xlsx":
+        df.to_excel(p, index=False)
+    else:
+        df.to_csv(p, index=False, encoding="utf-8-sig")
+    return p
+
+
+# =============================================================================================== training
+def _sample_rows(c: dict, recs: list[dict], d: pd.DataFrame, batch: str, weight: float) -> pd.DataFrame:
+    """Rows in the format of own.samples() (what training.own_rows reads) for (key, smiles, IE) records under the
+    target conditions, each with train_weight = weight."""
+    from . import materials, own
+    from .modeling import predict
+    if not recs:
+        return own.empty()
+    q, msgs = predict.build_queries([target_item(c, r["smiles"]) for r in recs], d, materials.lookup())
+    q.attrs.pop("material_kind", None)
+    ie = np.array([float(r["IE"]) for r in recs])
+    out = pd.DataFrame({"own_id": [f"{batch}:{r['id']}" for r in recs], "batch": batch,
+                        "row": np.arange(1, len(recs) + 1), "added_at": "", "origin": batch,
+                        "messages": [" | ".join(m) for m in msgs]})
+    out = pd.concat([out, q.reset_index(drop=True)], axis=1)
+    out["IE"] = ie
+    out["IP"] = scale.ip_of(ie)
+    out = own.conform(out)
+    out["train_weight"] = float(weight)
+    return out
+
+
+def counted_results(c: dict, use_own: bool, own_ids: set) -> list[dict]:
+    """The campaign's results that enter its training: all, except those in the user's samples (transferred, still in
+    the store) while the samples are used."""
+    out = []
+    for r in c["results"]:
+        oid = (r.get("transferred") or {}).get("own_id")
+        if use_own and oid and oid in own_ids:
+            continue
+        ie = _f(r.get("IE"))
+        if ie is not None and ie <= 100:
+            out.append(r)
+    return out
+
+
+class Training:
+    """The training of a campaign's ranking model: samples (own and campaign rows, own.samples() format), labels, the
+    training set (training.TrainingSet) and how to add placeholders."""
+
+    def __init__(self, c: dict, data: Data):
+        from . import own, training
+        self.c, self.data = c, data
+        self.spec = training.settings()
+        self.weight = float(c["settings"]["weight"])
+        mine = own.samples() if self.spec["use_own"] else own.empty()
+        self.own_ids = set(mine["own_id"].astype(str)) if len(mine) else set()
+        self.labels = {b["id"]: b.get("label") or b["id"] for b in own.batches()} if len(mine) else {}
+        self.batch = f"campaign-{c['id']}"
+        self.labels[self.batch] = f"campaign {c['name']}"
+        self.labels["placeholder"] = "placeholder"
+        self.results = counted_results(c, self.spec["use_own"], self.own_ids)
+        camp = _sample_rows(c, self.results, data.d, self.batch, self.weight)
+        self.samples = pd.concat([mine, camp], ignore_index=True) if len(mine) else camp
+        self.ts = self._build(self.samples)
+
+    def _build(self, samples):
+        from . import training
+        return training.build(self.data.d, {"use_own": True, "own_factor": self.spec["own_factor"]}, samples=samples,
+                              labels=self.labels)
+
+    def with_placeholders(self, ph: list[dict]):
+        """The training set plus placeholder rows ({"id", "smiles", "IE"}): in memory only."""
+        rows = _sample_rows(self.c, ph, self.data.d, "placeholder", self.weight)
+        return self._build(pd.concat([self.samples, rows], ignore_index=True) if len(self.samples) else rows)
+
+    def describe(self) -> dict:
+        own_n = self.ts.own_rows - len(self.results)
+        parts = ["ExCorr 2.0"]
+        if own_n > 0:
+            parts.append(f"{own_n:,} of your samples (each counts {self.spec['own_factor']:g} times)")
+        if self.results:
+            parts.append(f"{len(self.results)} result{'s' if len(self.results) != 1 else ''} of this campaign (each "
+                         f"counts {self.weight:g} times)")
+        return {"id": self.ts.id, "rows": int(len(self.ts.frame)), "own_samples": max(own_n, 0),
+                "campaign_results": len(self.results), "label": " and ".join(parts)}
+
+    def model(self, name: str):
+        """A model of this training set: the stored file where there is one (Predict's store for ExCorr 2.0 alone or
+        Predict's own set; the campaigns' store otherwise), else a fit that is stored."""
+        from .modeling import predict
+        ts = self.ts
+        if ts.weights is None:
+            return predict.get(name, ts.frame)[0]
+        if not self.results and predict.model_file(name, ts.id, None, predict.models_dir()).exists():
+            return predict.get(name, ts.frame, weights=ts.weights, set_id=ts.id)[0]
+        return predict.get(name, ts.frame, folder=models_dir(), weights=ts.weights, set_id=ts.id)[0]
+
+
+# =============================================================================================== ranking
+def score(mean, sd, strategy: str, k: float = 1.0, goal: str = "inhibitor") -> np.ndarray:
+    """The score of each candidate (larger is better): exploration sd; exploitation g*mean; balanced g*mean + k*sd
+    (g = +1 for inhibitors, -1 for accelerators). NaN where mean or sd is missing."""
+    g = 1.0 if goal == "inhibitor" else -1.0
+    mean, sd = np.asarray(mean, float), np.asarray(sd, float)
+    if strategy == "exploration":
+        return sd.copy()
+    if strategy == "exploitation":
+        return g * mean
+    if strategy == "balanced":
+        return g * mean + float(k) * sd
+    raise CampaignError(f"unknown strategy {strategy!r}")
+
+
+def build_batch(mean, sd, ranker, n: int, strategy: str, k: float, goal: str, eligible, progress=None) -> list[dict]:
+    """Pick n candidates one at a time: after each pick the ranker takes the candidate as a placeholder with its
+    predicted value (ranker.place) and returns the new mean and SD of all candidates; the next pick is taken from
+    those. eligible: mask of candidates that may be picked. Ties: the lower position first."""
+    mean, sd = np.asarray(mean, float).copy(), np.asarray(sd, float).copy()
+    ok = np.asarray(eligible, bool).copy()
+    picks = []
+    for j in range(n):
+        s = score(mean, sd, strategy, k, goal)
+        cand = np.flatnonzero(ok & np.isfinite(s))
+        if not len(cand):
+            break
+        i = int(cand[np.lexsort((cand, -s[cand]))[0]])
+        picks.append({"index": i, "predicted_IP": float(mean[i]), "predicted_sd": float(sd[i]), "score": float(s[i])})
+        ok[i] = False
+        if progress:
+            progress(j / n, f"pick {j + 1} of {n}")
+        if j + 1 < n and ok.any():
+            mean, sd = ranker.place(i, float(mean[i]))
+            mean, sd = np.asarray(mean, float).copy(), np.asarray(sd, float).copy()
+    return picks
+
+
+def _chunked(fn, q, progress, lo, hi, text):
+    """fn(q part) -> tuple of arrays, over chunks of CHUNK rows, with progress from lo to hi."""
+    parts = []
+    n = len(q)
+    for a in range(0, n, CHUNK):
+        if progress:
+            progress(lo + (hi - lo) * a / max(n, 1), f"{text} ({a:,} of {n:,})")
+        parts.append(fn(q.iloc[a:a + CHUNK]))
+    return tuple(np.concatenate([p[j] for p in parts]) for j in range(len(parts[0]))) if parts else ()
+
+
+class _GPState:
+    """A GP of the training set with placeholders, for one pool of query rows: latent SD per candidate, the mean,
+    and the smallest kernel value of each candidate's local set (to know whom a new placeholder can reach)."""
+
+    def __init__(self, training: Training, base, q: pd.DataFrame, ph: list[dict], progress=None, lo=0.0, hi=1.0):
+        from .modeling import features as feat
+        from .modeling import models
+        self.t, self.base, self.q = training, base, q.reset_index(drop=True)
+        fitted = base.params.get("fitted") or {}
+        self.kw = {**{k: v for k, v in base.params.items() if k != "fitted"},
+                   "lengthscale_grid": (fitted["lengthscale"],), "noise_grid": (fitted["noise_ratio"],)}
+        self.ph = list(ph)
+        self.gp = self._fit() if self.ph else base
+        self.mean, self.latent, self.kth = _chunked(self._predict, self.q, progress, lo, hi,
+                                                    "predicting the candidates")
+        self.fp = feat.morgan(list(feat.structure_key(self.q).astype(str)), n_bits=models.TanimotoGP.N_BITS,
+                              counts=False)
+        self._models = models
+
+    def _fit(self):
+        from .modeling import models
+        ts = self.t.with_placeholders(self.ph)
+        return models.make("gp", **self.kw).fit(ts.frame, ts.frame["y"], sample_weight=ts.weights)
+
+    def _predict(self, part):
+        mean, latent, _ = self.gp.predict_parts(part)
+        _, k = self.gp.local(part)
+        return mean, latent, k[:, -1]
+
+    def place(self, i: int, value: float):
+        """Add candidate i as a placeholder with this predicted IP; predict again the candidates it can reach."""
+        from .modeling import features as feat
+        self.ph.append({"id": f"pick{len(self.ph)}", "smiles": str(self.q["input_smiles"].iloc[i]),
+                        "IE": float(scale.ie_of(value))})
+        self.gp = self._fit()
+        s2 = float(self.gp.params["fitted"]["signal_var"])
+        T = feat.tanimoto(self.fp[i:i + 1], self.fp)[0].astype(float)
+        reach = np.flatnonzero((s2 * T >= self.kth * (1 - 1e-6)) | (np.arange(len(T)) == i))
+        if len(reach):
+            m, lat, k = self._predict(self.q.iloc[reach])
+            self.mean[reach], self.latent[reach], self.kth[reach] = m, lat, k
+        self.reached = len(reach)
+        return self.mean, self.latent
+
+
+class GPRanker:
+    name = "gp"
+    method = ("Gaussian process: each pick is added with its predicted value as a placeholder and the GP is fitted "
+              "again with its hyperparameters kept; the candidates near it get a smaller uncertainty")
+
+    def __init__(self, training: Training, ph: list[dict], progress=None):
+        self.t, self.ph, self.progress = training, ph, progress
+
+    def start(self, q):
+        base = self.t.model("gp")
+        self.state = _GPState(self.t, base, q, self.ph, self.progress, 0.3, 0.8)
+        return self.state.mean, self.state.latent
+
+    def place(self, i, value):
+        return self.state.place(i, value)
+
+
+class CompactRanker:
+    name = "compact"
+    method = ("the paper's model ranks; for the placeholders the Gaussian process is used: each pick is added to the "
+              "GP with its predicted value, and the member SD of a candidate is scaled by how much the GP's "
+              "uncertainty of that candidate falls")
+
+    def __init__(self, training: Training, ph: list[dict], progress=None):
+        self.t, self.ph, self.progress = training, ph, progress
+
+    def start(self, q):
+        if self.progress:
+            self.progress(0.2, "the paper's model (fitted once per training set, about a minute)")
+        m = self.t.model("compact")
+        self.mean = _chunked(lambda p: (m.predict(p)[0], m.member_sd(p)), q, self.progress, 0.25, 0.4,
+                             "predicting with the paper's model")
+        self.mean, self.msd = self.mean
+        gp = self.t.model("gp")
+        if self.ph:
+            self.lat0 = _chunked(lambda p: (gp.predict_parts(p)[1],), q, self.progress, 0.4, 0.55,
+                                 "uncertainty of the Gaussian process")[0]
+        self.state = _GPState(self.t, gp, q, self.ph, self.progress, 0.55, 0.8)
+        if not self.ph:
+            self.lat0 = self.state.latent.copy()
+        return self.mean, self._sd()
+
+    def _sd(self):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = np.where(self.lat0 > 0, self.state.latent / self.lat0, 1.0)
+        return self.msd * np.clip(ratio, 0.0, 1.0)
+
+    def place(self, i, value):
+        self.state.place(i, value)
+        return self.mean, self._sd()
+
+
+RANKERS = {"gp": GPRanker, "compact": CompactRanker}
+
+
+def expected_seconds(c: dict, n_pool: int | None = None) -> int:
+    """Rough seconds of a ranking on the development PC: the model (if not stored), the pool's prediction, the
+    picks."""
+    s = c["settings"]
+    n = int(n_pool if n_pool is not None else (c.get("pool") or {}).get("size") or 0)
+    model = s["model"]
+    t = 10 + n * 0.004 + FIT_S.get("gp", 12) + n * PREDICT_S["gp"]
+    if model == "compact":
+        t += FIT_S["compact"] + n * PREDICT_S["compact"]
+    t += (s["batch_size"] - 1) * (GP_FIXED_FIT_S + 2)
+    return int(round(t))
+
+
+def rank(cid: str, data: Data, progress=None) -> dict:
+    """Rank the pool and propose a batch (a new round): see the module docstring. Stores the round, its proposals and
+    the ranking of the pool when done; nothing is stored when it fails or is cancelled."""
+    t0 = time.perf_counter()
+    prog = progress or (lambda f, t: None)
+    c = _read(cid)
+    s = c["settings"]
+    pool = read_pool(cid)
+    if not len(pool):
+        raise CampaignError("The pool is empty: build it first.")
+    if not target_item(c):
+        raise CampaignError("Give the target conditions first.")
+    prog(0.0, "the training set of the campaign")
+    tr = Training(c, data)
+    prog(0.05, "reading the candidates under the target conditions")
+    q = queries(c, pool, data.d, lambda f, t: prog(0.05 + 0.1 * f, t))
+    pool = _flags(c, pool, data, q)
+    open_p = [p for p in c["proposals"] if p.get("state") == "open" and p.get("placeholder")]
+    ph = [{"id": p["id"], "smiles": p["smiles"], "IE": float(scale.ie_of(p["predicted_IP"]))} for p in open_p
+          if _f(p.get("predicted_IP")) is not None]
+    ranker = RANKERS[s["model"]](tr, ph, prog)
+    prog(0.15, f"fitting or reading the ranking model ({MODEL_LABELS.get(s['model'], s['model'])})")
+    mean, sd = ranker.start(q)
+    mean0, sd0 = np.array(mean, float), np.array(sd, float)           # the rankers update their arrays in place
+    taken = {r["key"] for r in c["results"]} | {p["key"] for p in c["proposals"] if p["state"] in ("open", "not_measured")}
+    ok = q["smiles_ok"].to_numpy(bool) & ~pool["key"].isin(taken).to_numpy()
+    if s["skip_measured"]:
+        ok &= pool["measured_IP"].isna().to_numpy()
+    sc0 = score(mean0, sd0, s["strategy"], s["k"], c["goal"])
+    picks = build_batch(mean0, sd0, ranker, s["batch_size"], s["strategy"], s["k"], c["goal"], ok,
+                        lambda f, t: prog(0.8 + 0.19 * f, t))
+    if not picks:
+        raise CampaignError("No candidate can be proposed: every candidate is measured already, proposed or left out.")
+    prog(0.99, "saving")
+    order = np.lexsort((np.arange(len(sc0)), -np.nan_to_num(sc0, nan=-np.inf)))
+    rnk = np.empty(len(sc0), float)
+    rnk[order] = np.arange(1, len(sc0) + 1)
+    rnk[~np.isfinite(sc0)] = np.nan
+    secs = round(time.perf_counter() - t0, 1)
+    out = {}
+
+    def fn(c2):
+        r = len(c2["rounds"]) + 1
+        props = []
+        for j, pk in enumerate(picks):
+            row = pool.iloc[pk["index"]]
+            props.append({"id": f"p{r}-{j + 1}", "round": r, "rank": j + 1, "key": row["key"], "smiles": row["smiles"],
+                          "name": row["name"], "cas": row["cas"], "predicted_IP": pk["predicted_IP"],
+                          "predicted_sd": pk["predicted_sd"], "score": pk["score"], "strategy": s["strategy"],
+                          "state": "open", "placeholder": True, "result": None})
+        c2["proposals"].extend(props)
+        c2["rounds"].append({"round": r, "created_at": _now(), "strategy": s["strategy"], "k": s["k"],
+                             "model": s["model"], "batch_size": s["batch_size"], "goal": c2["goal"],
+                             "training": tr.describe(), "placeholders_open": len(ph),
+                             "placeholder_method": ranker.method, "pool_ranked": int(len(pool)),
+                             "eligible": int(ok.sum()), "seconds": secs, "target": dict(c2["target"])})
+        out["round"] = r
+        out["proposals"] = props
+    with _LOCK:
+        pool2 = pool.copy()
+        pool2["predicted_IP"], pool2["predicted_sd"], pool2["score"] = mean0, sd0, sc0
+        pool2["rank"] = pd.array([None if not np.isfinite(x) else int(x) for x in rnk], dtype="Int64")
+        c_now = _update(cid, fn)
+        pool2["ranked_round"] = out["round"]
+        _write_pool(cid, pool2)
+    return {"round": out["round"], "proposals": out["proposals"], "seconds": secs, "campaign": view(c_now),
+            "message": f"Round {out['round']}: {len(picks)} proposal{'s' if len(picks) != 1 else ''} from "
+                       f"{int(ok.sum()):,} eligible candidates ({secs:g} s)."}
+
+
+# =============================================================================================== the view
+def _best(c: dict, results: list[dict]):
+    vals = [r for r in results if _f(r.get("IP")) is not None]
+    if not vals:
+        return None
+    f = max if c.get("goal", "inhibitor") == "inhibitor" else min
+    b = f(vals, key=lambda r: r["IP"])
+    return {"IP": b["IP"], "IE": b["IE"], "result": b["id"], "name": b.get("name") or "", "round": b.get("round")}
+
+
+def view(c: dict) -> dict:
+    """The campaign with what the page shows besides it: the folder, the open placeholders, per round its proposals
+    and the best value so far, the points of the chart (measured against predicted IP)."""
+    rounds = []
+    by_round: dict = {}
+    for p in c["proposals"]:
+        by_round.setdefault(p["round"], []).append(p)
+    res = {r["id"]: r for r in c["results"]}
+    for rd in c["rounds"]:
+        r = rd["round"]
+        upto = [x for x in c["results"] if (x.get("round") or 0) <= r]
+        rounds.append({**rd, "proposals": [{**p, "measured_IP": res[p["result"]]["IP"] if p.get("result") in res else None,
+                                            "measured_IE": res[p["result"]]["IE"] if p.get("result") in res else None}
+                                           for p in by_round.get(r, [])],
+                       "best_so_far": _best(c, upto)})
+    points = [{"result": r["id"], "round": r.get("round"), "name": r.get("name") or r["smiles"], "smiles": r["smiles"],
+               "predicted_IP": r["predicted_IP"], "predicted_sd": r.get("predicted_sd"), "IP": r["IP"], "IE": r["IE"]}
+              for r in c["results"] if _f(r.get("predicted_IP")) is not None]
+    out = dict(c)
+    out.update(folder=str(folder(c["id"])), history=rounds, chart=points, best=_best(c, c["results"]),
+               placeholders=sum(1 for p in c["proposals"] if p.get("placeholder")),
+               unproposed_results=sum(1 for r in c["results"] if not r.get("proposal")),
+               to_transfer=sum(1 for r in c["results"] if not (r.get("transferred") or {}).get("own_id")
+                               and not (r.get("transferred") or {}).get("duplicate")),
+               expected_seconds=expected_seconds(c))
+    return clean(out)
+
+
+# =============================================================================================== uncertainty check
+def check_rows(data: Data, filters: dict) -> tuple[np.ndarray, dict]:
+    """Mask of the training rows in the filtered subset (by sample_id), and counts."""
+    from .data import FilterError
+    try:
+        m = data.ds.mask(filters or {})
+    except FilterError as e:
+        raise CampaignError(f"Filter: {e}.") from None
+    ids = set(data.ds.df["sample_id"].astype(str)[m])
+    d = data.d
+    rows = d["sample_id"].astype(str).isin(ids).to_numpy()
+    papers = int(d["paper_group"][rows].nunique())
+    return rows, {"rows": int(rows.sum()), "papers": papers, "selected_in_table": int(m.sum())}
+
+
+def check_estimate(data: Data, filters: dict, model: str = "gp") -> dict:
+    if model not in CHECK_MODELS:
+        raise CampaignError(f"The model must be one of {', '.join(CHECK_MODELS)}.")
+    rows, n = check_rows(data, filters)
+    k = min(CHECK_K, n["papers"])
+    secs = int(round(k * FIT_S.get(model, 12) + n["rows"] * PREDICT_S.get(model, 0.01) + 5))
+    problem = ""
+    if n["rows"] == 0:
+        problem = "The selection holds no training row of ExCorr 2.0."
+    elif n["rows"] > CHECK_MAX_ROWS:
+        problem = f"The selection holds {n['rows']:,} training rows; the check takes at most {CHECK_MAX_ROWS:,}. Narrow the filter."
+    elif n["papers"] < 2:
+        problem = "The check needs at least two papers: the rows are held out by paper."
+    return {**n, "folds": k, "expected_seconds": secs, "model": model, "problem": problem}
+
+
+class _CheckGP:
+    def __init__(self, frame):
+        from .modeling import models
+        self.m = models.make("gp").fit(frame, frame["y"])
+
+    def predict(self, X):
+        mean, latent, noise = self.m.predict_parts(X)
+        sd = np.sqrt(latent ** 2 + noise ** 2)
+        return mean, mean - self.m.z * sd, mean + self.m.z * sd, latent
+
+
+class _CheckCompact:
+    def __init__(self, frame):
+        from .modeling import models
+        self.m = models.make("compact").fit(frame, frame["y"])
+
+    def predict(self, X):
+        mean, lo, hi = self.m.predict(X)
+        return mean, lo, hi, self.m.member_sd(X)
+
+
+CHECK_MODELS = {"gp": _CheckGP, "compact": _CheckCompact}
+
+
+def _spearman(a, b) -> float:
+    from scipy.stats import spearmanr
+    if len(a) < 3 or np.all(a == a[0]) or np.all(b == b[0]):
+        return float("nan")
+    return float(spearmanr(a, b)[0])
+
+
+def run_check(data: Data, filters: dict, model: str = "gp", k: int = CHECK_K, B: int = CHECK_B, seed: int = 0,
+              progress=None, store: bool = True) -> dict:
+    """The uncertainty check (see the module docstring): rows, papers, coverage of the 90 % interval, mean absolute
+    error by quintile of the uncertainty, the rank correlation of uncertainty and absolute error with a bootstrap
+    interval over papers, two sentences. Stored in checks/<id>.json with its settings."""
+    from .modeling import evaluate
+    prog = progress or (lambda f, t: None)
+    est = check_estimate(data, filters, model)
+    if est["problem"]:
+        raise CampaignError(est["problem"])
+    t0 = time.perf_counter()
+    d = data.d
+    rows, n = check_rows(data, filters)
+    k = min(int(k), n["papers"])
+    folds = evaluate.make_folds(d, rows=rows, scheme="kfold", k=k, seed=seed)
+    y = d["y"].to_numpy(float)
+    mean, lo, hi, unc = (np.full(len(d), np.nan) for _ in range(4))
+    todo = sorted(set(folds[rows]))
+    for i, j in enumerate(todo):
+        prog(i / len(todo) * 0.9, f"fold {i + 1} of {len(todo)}: fitting on the other rows")
+        te = rows & (folds == j)
+        tr = folds != j
+        m = CHECK_MODELS[model](d[tr].reset_index(drop=True))
+        prog((i + 0.7) / len(todo) * 0.9, f"fold {i + 1} of {len(todo)}: predicting {int(te.sum()):,} rows")
+        mean[te], lo[te], hi[te], unc[te] = m.predict(d[te].reset_index(drop=True))
+    prog(0.92, "scores")
+    sel = rows & np.isfinite(mean) & np.isfinite(unc)
+    yy, mm, uu = y[sel], mean[sel], unc[sel]
+    err = np.abs(yy - mm)
+    cover = float(np.mean((yy >= lo[sel]) & (yy <= hi[sel])))
+    rk = pd.Series(uu).rank(method="first").to_numpy()
+    qn = np.minimum((rk - 1) * 5 // len(uu), 4).astype(int)
+    quint = []
+    for qi in range(5):
+        m = qn == qi
+        quint.append({"quintile": qi + 1, "rows": int(m.sum()), "unc_lo": float(uu[m].min()) if m.any() else None,
+                      "unc_hi": float(uu[m].max()) if m.any() else None,
+                      "unc_mean": float(uu[m].mean()) if m.any() else None,
+                      "mae": float(err[m].mean()) if m.any() else None})
+    rho = _spearman(uu, err)
+    papers = d["paper_group"].astype(str).to_numpy()[sel]
+    names, inv = np.unique(papers, return_inverse=True)
+    groups = [np.flatnonzero(inv == g) for g in range(len(names))]
+    rng = np.random.default_rng(seed)
+    boots = []
+    for b in range(B):
+        if b % 100 == 0:
+            prog(0.92 + 0.07 * b / B, "bootstrap over papers")
+        pick = np.concatenate([groups[g] for g in rng.integers(0, len(groups), len(groups))])
+        r = _spearman(uu[pick], err[pick])
+        if np.isfinite(r):
+            boots.append(r)
+    lo_r, hi_r = (float(np.quantile(boots, 0.025)), float(np.quantile(boots, 0.975))) if len(boots) >= 20 else (None, None)
+    res = {"format": FORMAT, "id": _new_id(), "created_at": _now(),
+           "settings": {"filters": filters, "model": model, "k": k, "seed": seed, "B": B,
+                        "training": "ExCorr 2.0 alone (training rows outside the held-out fold; your samples are not "
+                                    "used)"},
+           "rows": int(sel.sum()), "papers": int(len(names)), "folds": len(todo), "coverage90": cover,
+           "mae": float(err.mean()), "quintiles": quint,
+           "spearman": {"rho": rho, "lo": lo_r, "hi": hi_r, "draws": len(boots)},
+           "uncertainty": "latent SD of the Gaussian process" if model == "gp" else "SD over the bootstrap members",
+           "seconds": round(time.perf_counter() - t0, 1)}
+    res["sentences"] = check_sentences(res)
+    if store:
+        p = checks_dir() / f"{res['id']}.json"
+        _atomic(p, lambda t: t.write_text(json.dumps(clean(res), indent=1, ensure_ascii=False), encoding="utf-8"))
+    prog(1.0, "done")
+    return clean(res)
+
+
+def check_sentences(res: dict) -> list[str]:
+    s = res["spearman"]
+    rho, lo, hi = s["rho"], s["lo"], s["hi"]
+    q = res["quintiles"]
+    if rho is None or not np.isfinite(rho if rho is not None else np.nan) or lo is None:
+        first = ("The rank correlation of uncertainty and error could not be estimated on these rows (too few rows or "
+                 "papers).")
+    elif lo > 0:
+        first = (f"On these rows, a larger predicted uncertainty went with larger errors (rank correlation {rho:.2f}, "
+                 f"95 % interval {lo:.2f} to {hi:.2f}): exploration by uncertainty points to compounds the model knows "
+                 "less about here.")
+    elif hi < 0:
+        first = (f"On these rows, a larger predicted uncertainty went with smaller errors (rank correlation {rho:.2f}, "
+                 f"95 % interval {lo:.2f} to {hi:.2f}): the uncertainty is no guide to the error here, and "
+                 "exploration by uncertainty is not supported by this check.")
+    else:
+        first = (f"On these rows, the predicted uncertainty did not order the errors (rank correlation {rho:.2f}, 95 % "
+                 f"interval {lo:.2f} to {hi:.2f} includes 0): exploration by uncertainty is then close to a random "
+                 "choice among these compounds.")
+    second = (f"The mean absolute error was {q[0]['mae']:.2f} IP in the fifth of the rows with the smallest "
+              f"uncertainty and {q[-1]['mae']:.2f} IP in the fifth with the largest; the 90 % interval held "
+              f"{100 * res['coverage90']:.0f} % of the measured values.") if q and q[0]["mae"] is not None and \
+        q[-1]["mae"] is not None else ""
+    return [x for x in (first, second) if x]
+
+
+def list_checks() -> list[dict]:
+    out = []
+    d = checks_dir()
+    for p in sorted(d.glob("*.json"), reverse=True) if d.is_dir() else []:
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            out.append({"id": p.stem, "error": "cannot be read"})
+            continue
+        out.append({k: obj.get(k) for k in ("id", "created_at", "settings", "rows", "papers", "coverage90",
+                                            "spearman", "seconds")})
+    return out
+
+
+def get_check(check_id: str) -> dict:
+    if not ID_RE.match(str(check_id)):
+        raise KeyError(check_id)
+    p = checks_dir() / f"{check_id}.json"
+    if not p.is_file():
+        raise KeyError(check_id)
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+# =============================================================================================== jobs
+class Job:
+    def __init__(self, kind: str, campaign: str | None, expected: int | None = None):
+        self.id = uuid.uuid4().hex[:12]
+        self.kind, self.campaign, self.expected = kind, campaign, expected
+        self.state, self.progress, self.text = "running", 0.0, "starting"
+        self.started, self.ended = time.monotonic(), None
+        self.error = self.result = None
+        self.cancel = threading.Event()
+        self.thread = None
+
+    def info(self) -> dict:
+        now = self.ended or time.monotonic()
+        return clean({"id": self.id, "kind": self.kind, "campaign": self.campaign, "state": self.state,
+                      "progress": round(self.progress, 3), "text": self.text, "seconds": round(now - self.started, 1),
+                      "expected_seconds": self.expected, "error": self.error, "result": self.result})
+
+
+_JOBS: OrderedDict = OrderedDict()
+_JOB_LOCK = threading.Lock()
+
+
+def start_job(kind: str, fn, campaign: str | None = None, expected: int | None = None) -> dict:
+    """Run fn(progress) in a background thread (one job at a time). progress(fraction, text) raises Cancelled after
+    cancel_job(). The job's result is what fn returns; a failure is the job's error (nothing else changes)."""
+    with _JOB_LOCK:
+        busy = [j for j in _JOBS.values() if j.state == "running"]
+        if busy:
+            raise Busy(f"Another job runs ({busy[0].kind}"
+                       f"{' of another campaign' if busy[0].campaign and busy[0].campaign != campaign else ''}); "
+                       "wait for it or cancel it.")
+        job = Job(kind, campaign, expected)
+        _JOBS[job.id] = job
+        while len(_JOBS) > 20:
+            _JOBS.popitem(last=False)
+
+    def progress(frac, text):
+        if job.cancel.is_set():
+            raise Cancelled()
+        job.progress = max(job.progress, min(float(frac), 1.0))
+        job.text = text
+
+    def run():
+        try:
+            job.result = fn(progress)
+            job.state = "done"
+            job.progress, job.text = 1.0, "done"
+        except Cancelled:
+            job.state, job.text = "cancelled", "cancelled: nothing was stored"
+        except Exception as e:                                  # noqa: BLE001 - shown on the page
+            job.state = "failed"
+            job.error = str(e) if isinstance(e, CampaignError) else f"{type(e).__name__}: {e}"
+        finally:
+            job.ended = time.monotonic()
+    job.thread = threading.Thread(target=run, name=f"excorr-campaign-{kind}", daemon=True)
+    job.thread.start()
+    return job.info()
+
+
+def job_info(jid: str) -> dict:
+    j = _JOBS.get(jid)
+    if j is None:
+        raise KeyError(jid)
+    return j.info()
+
+
+def jobs(campaign: str | None = None) -> list[dict]:
+    return [j.info() for j in _JOBS.values() if campaign is None or j.campaign == campaign]
+
+
+def cancel_job(jid: str) -> dict:
+    j = _JOBS.get(jid)
+    if j is None:
+        raise KeyError(jid)
+    j.cancel.set()
+    return j.info()
+
+
+def start_rank(cid: str, data: Data) -> dict:
+    c = _read(cid)
+    if not (c.get("pool") or {}).get("size"):
+        raise CampaignError("The pool is empty: build it first.")
+    if not target_item(c):
+        raise CampaignError("Give the target conditions first.")
+
+    def fn(progress):
+        r = rank(cid, data, progress)
+        return {"round": r["round"], "message": r["message"], "seconds": r["seconds"]}
+    return start_job("rank", fn, cid, expected_seconds(c))
+
+
+def start_check(data: Data, filters: dict, model: str = "gp") -> dict:
+    est = check_estimate(data, filters, model)
+    if est["problem"]:
+        raise CampaignError(est["problem"])
+
+    def fn(progress):
+        r = run_check(data, filters, model, progress=progress)
+        return {"check": r["id"], "message": f"Uncertainty check on {r['rows']:,} rows of {r['papers']} papers done."}
+    return start_job("check", fn, None, est["expected_seconds"])
+
+
+# =============================================================================================== the map
+def map_layers(cid: str, layout, placed: pd.DataFrame | None = None, which: str = "umap", limit: int = 2000) -> dict:
+    """The map of a campaign: positions (space.Layout of the build; structures not in it are placed once with
+    Layout.place and kept in map.parquet; at most `limit` new placements per call, `pending` says how many are left)
+    of the release structures (background) and of the campaign's layers: tested (a result), batch (open proposals of
+    the latest round), pool (candidates not yet proposed or measured). Each point carries its layers; drawn_in()
+    gives the layer it is drawn in for the visible layers."""
+    c = _read(cid)
+    pool = read_pool(cid)
+    xc, yc = f"{which}_x", f"{which}_y"
+    frame = layout.frame
+    bg = frame[[xc, yc]].dropna()
+    if placed is not None and len(placed) and xc in placed.columns:
+        bg = pd.concat([bg, placed[[xc, yc]].dropna()])
+    bg = bg[~bg.index.duplicated()]
+    latest = max((r["round"] for r in c["rounds"]), default=0)
+    tested = {}
+    for r in c["results"]:
+        tested[r["key"]] = r
+    batch = {p["key"]: p for p in c["proposals"] if p["round"] == latest and p["state"] == "open"}
+    used = set(tested) | {p["key"] for p in c["proposals"]}
+    pool_keys = [k for k in pool["key"] if k not in used]
+    smiles = {}
+    for _, row in pool.iterrows():
+        smiles[row["key"]] = row["smiles"]
+    for r in c["results"]:
+        smiles.setdefault(r["key"], r["smiles"])
+    for p in c["proposals"]:
+        smiles.setdefault(p["key"], p["smiles"])
+    keys = list(dict.fromkeys(list(batch) + list(tested) + pool_keys))
+    pos = _positions(cid, keys, smiles, layout, placed, limit)
+    pts = []
+    names = dict(zip(pool["key"], pool["name"]))
+    for k in keys:
+        layers = [L for L, member in (("batch", k in batch), ("tested", k in tested), ("pool", k in pool_keys)) if member]
+        if k in bg.index:
+            layers.append("excorr")
+        xy = pos.get(k, {}).get(which)
+        rec = {"key": k, "layers": layers, "x": None if xy is None else xy[0], "y": None if xy is None else xy[1],
+               "name": names.get(k) or (tested[k].get("name") if k in tested else "") or "", "smiles": smiles.get(k, "")}
+        if k in tested:
+            r = tested[k]
+            rec.update(IP=r["IP"], IE=r["IE"], round=r.get("round"), result=r["id"])
+        if k in batch:
+            p = batch[k]
+            rec.update(predicted_IP=p.get("predicted_IP"), predicted_sd=p.get("predicted_sd"), rank=p.get("rank"),
+                       proposal=p["id"], round=p["round"])
+        pts.append(rec)
+    missing = [k for k in keys if k not in pos]
+    counts = {L: sum(1 for p in pts if L in p["layers"]) for L in ("tested", "batch", "pool")}
+    counts["excorr"] = int(len(bg))
+    return clean({"layout": which, "background": {"keys": list(bg.index.astype(str)),
+                                                   "x": [round(float(v), 4) for v in bg[xc]],
+                                                   "y": [round(float(v), 4) for v in bg[yc]]},
+                  "points": pts, "counts": counts, "pending": len(missing),
+                  "unplaced": sum(1 for p in pts if p["x"] is None and p["key"] in pos),
+                  "bounds": layout.bounds(placed).get(which), "settings": c["settings"]["map"]})
+
+
+ORDER = ("batch", "tested", "pool", "excorr")
+
+
+def drawn_in(layers: list[str], visible: dict) -> str | None:
+    """The layer a point is drawn in: the topmost visible one of its layers (batch > tested > pool > excorr)."""
+    for L in ORDER:
+        if L in layers and visible.get(L, False):
+            return L
+    return None
+
+
+def _positions(cid, keys, smiles, layout, placed, limit) -> dict:
+    """key -> {"umap": [x, y] | None, "pca": [x, y] | None}: from the layout (InChIKey in its index), from the
+    placements of the build (placed), from map.parquet, else placed now (at most limit) and kept."""
+    frame = layout.frame
+    out = {}
+    p = folder(cid) / "map.parquet"
+    kept = pd.DataFrame(columns=["key", "build", "umap_x", "umap_y", "pca_x", "pca_y"])
+    if p.is_file():
+        try:
+            kept = pd.read_parquet(p)
+        except Exception:                                  # noqa: BLE001 - computed again
+            kept = kept.iloc[0:0]
+    build = str(layout.meta.get("build"))
+    kept = kept[kept["build"].astype(str) == build]
+    have = {r["key"]: r for r in kept.to_dict("records")}
+
+    def xy(r, name):
+        x, y = r.get(f"{name}_x"), r.get(f"{name}_y")
+        return None if x is None or y is None or pd.isna(x) or pd.isna(y) else [float(x), float(y)]
+    todo = []
+    for k in keys:
+        if k in frame.index:
+            r = frame.loc[k]
+            out[k] = {"umap": xy(r, "umap"), "pca": xy(r, "pca")}
+        elif placed is not None and k in placed.index:
+            r = placed.loc[k]
+            out[k] = {"umap": xy(r, "umap"), "pca": xy(r, "pca")}
+        elif k in have:
+            out[k] = {"umap": xy(have[k], "umap"), "pca": xy(have[k], "pca")}
+        else:
+            todo.append(k)
+    todo = todo[:limit]
+    if todo:
+        res = layout.place([smiles.get(k, "") for k in todo])
+        new = []
+        for k, r in zip(todo, res):
+            u, pc = r.get("umap"), r.get("pca")
+            out[k] = {"umap": u, "pca": pc}
+            new.append({"key": k, "build": build, "umap_x": u[0] if u else np.nan, "umap_y": u[1] if u else np.nan,
+                        "pca_x": pc[0] if pc else np.nan, "pca_y": pc[1] if pc else np.nan})
+        allp = pd.concat([kept, pd.DataFrame(new)], ignore_index=True) if len(kept) else pd.DataFrame(new)
+        allp = allp.astype({"key": str, "build": str, "umap_x": float, "umap_y": float, "pca_x": float, "pca_y": float})
+        _atomic(p, lambda t: allp.to_parquet(t, index=False))
+    return out
