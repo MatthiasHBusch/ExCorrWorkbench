@@ -165,7 +165,9 @@
         var c = document.getElementById("counts");
         return { state: { filters: spec(), sort: view.sort, desc: view.desc, page: view.page + 1, select: view.sel,
           own: ownShown() },
-          words: "Data view: " + (c ? c.textContent : "") + "; page " + (view.page + 1) + " of " + view.pages +
+          words: "Data view: " + (c ? Array.prototype.map.call(c.children, function (x) {
+            return x.textContent.replace(/\s+/g, " ").trim();
+          }).join("; ") : "") + "; page " + (view.page + 1) + " of " + view.pages +
             ", sorted by " + view.sort + (view.desc ? " (descending)" : "") +
             (view.sel ? "; the row " + view.sel + " is open in the detail panel" : "") };
       },

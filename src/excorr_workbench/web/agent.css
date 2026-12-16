@@ -16,10 +16,21 @@
 .agententry.refused .agentoutcome, .agententry.refusedbythepage .agentoutcome { color: var(--bad); }
 .agententry.error .agentoutcome, .agententry.notdone .agentoutcome,
 .agententry.notanswered .agentoutcome { color: var(--warn); }
-.agentarea { position: fixed; top: 52px; right: 12px; z-index: 900; width: 380px; max-width: calc(100vw - 24px); }
+.agentarea { position: fixed; top: 52px; right: 12px; z-index: 900; width: 380px; max-width: calc(100vw - 24px);
+  max-height: 60vh; overflow: auto; }
+.agentall { display: block; margin: 0 0 4px auto; font-size: 11.5px; padding: 1px 7px; }
+.agentask { position: relative; margin-bottom: 6px; padding: 7px 9px; border-radius: 5px; font-size: 13px;
+  background: var(--panel); border: 2px solid var(--warn); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); }
+.agentask .agentpath { margin: 4px 0 6px; overflow-wrap: anywhere; }
+.agentask button { margin-right: 6px; }
 .agentnote, .agentline { position: relative; margin-bottom: 6px; padding: 6px 26px 6px 9px; border-radius: 5px;
   font-size: 13px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1); overflow-wrap: anywhere; }
 .agentnote { background: var(--warn-bg); border: 1px solid #e8cf96; }
 .agentline { background: var(--accent-bg); border: 1px solid #c3d6ea; }
 .agentx { position: absolute; top: 3px; right: 3px; padding: 0 5px; border: none; background: transparent;
   font-size: 15px; line-height: 1; }
+.badge-agent { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 8px; font-size: 10.5px;
+  font-weight: 600; background: var(--warn-bg); color: var(--warn); vertical-align: 1px; cursor: help; }
+.badge-agent.plain { background: var(--line2); color: var(--muted); }
+details.history { margin: 10px 0; font-size: 12.5px; }
+details.history ul { margin: 4px 0; padding-left: 18px; max-height: 260px; overflow: auto; }

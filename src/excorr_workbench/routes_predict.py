@@ -64,7 +64,10 @@ def _models(names) -> list[str]:
 
 
 @router.get("/status")
-def status(svc: prediction.Service = Depends(service)):
+def status(request: Request, svc: prediction.Service = Depends(service)):
+    from . import agent                  # agent (stage 4): below run an agent's look starts no refit
+    if agent.is_agent(request) and agent.rank(agent.level()) < agent.rank("run"):
+        return svc.status(check=False)
     return svc.status()
 
 

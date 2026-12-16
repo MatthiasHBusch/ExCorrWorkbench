@@ -116,6 +116,13 @@ def _answer():
         raise HTTPException(503, str(e)) from None
 
 
+def by(request: Request) -> str | None:
+    """"agent" for a request of the agent (the header X-ExCorr-Agent, agent.py), else None (the user): the
+    functions of campaigns.py write it with the change."""
+    from .agent import is_agent
+    return "agent" if is_agent(request) else None
+
+
 def _chosen(path):
     if not files.was_chosen(path):
         raise HTTPException(403, "Choose the file in the file dialog of the workbench.")
@@ -141,9 +148,9 @@ def list_all():
 
 
 @router.post("")
-def create(q: CreateQ):
+def create(q: CreateQ, request: Request):
     with _answer():
-        return campaigns.create(q.name, q.goal, q.target, q.settings)
+        return campaigns.create(q.name, q.goal, q.target, q.settings, by=by(request))
 
 
 @router.get("/checks")
@@ -190,9 +197,9 @@ def get(cid: str):
 
 
 @router.post("/{cid}")
-def update(cid: str, q: UpdateQ, d: campaigns.Data = Depends(data)):
+def update(cid: str, q: UpdateQ, request: Request, d: campaigns.Data = Depends(data)):
     with _answer():
-        return campaigns.update(cid, q.name, q.goal, q.target, q.settings, d)
+        return campaigns.update(cid, q.name, q.goal, q.target, q.settings, d, by=by(request))
 
 
 @router.post("/{cid}/delete")
@@ -245,10 +252,10 @@ def _table(token):
 
 
 @router.post("/{cid}/pool")
-def set_pool(cid: str, q: PoolQ, d: campaigns.Data = Depends(data)):
+def set_pool(cid: str, q: PoolQ, request: Request, d: campaigns.Data = Depends(data)):
     t = _table(q.token) if q.source == "table" else None
     with _answer():
-        return campaigns.set_pool(cid, d, q.source, q.filters, t, q.mapping)
+        return campaigns.set_pool(cid, d, q.source, q.filters, t, q.mapping, by=by(request))
 
 
 @router.get("/{cid}/pool")
@@ -265,41 +272,41 @@ def measured(cid: str, d: campaigns.Data = Depends(data)):
 
 # ---------------------------------------------------------------------------------------------- ranking
 @router.post("/{cid}/rank")
-def rank(cid: str, d: campaigns.Data = Depends(data)):
+def rank(cid: str, request: Request, d: campaigns.Data = Depends(data)):
     with _answer():
-        return campaigns.start_rank(cid, d)
+        return campaigns.start_rank(cid, d, by=by(request))
 
 
 # ---------------------------------------------------------------------------------------------- results
 @router.post("/{cid}/results")
-def add_result(cid: str, q: ResultQ):
+def add_result(cid: str, q: ResultQ, request: Request):
     with _answer():
-        return campaigns.add_result(cid, q.value, q.scale, q.proposal, q.smiles, q.name, q.cas)
+        return campaigns.add_result(cid, q.value, q.scale, q.proposal, q.smiles, q.name, q.cas, by=by(request))
 
 
 @router.post("/{cid}/results/table")
-def results_table(cid: str, q: TableResultsQ):
+def results_table(cid: str, q: TableResultsQ, request: Request):
     t = _table(q.token)
     with _answer():
-        return campaigns.results_from_table(cid, t, q.mapping, q.scale)
+        return campaigns.results_from_table(cid, t, q.mapping, q.scale, by=by(request))
 
 
 @router.post("/{cid}/results/{rid}")
-def edit_result(cid: str, rid: str, q: EditQ):
+def edit_result(cid: str, rid: str, q: EditQ, request: Request):
     with _answer():
-        return campaigns.edit_result(cid, rid, q.value, q.scale)
+        return campaigns.edit_result(cid, rid, q.value, q.scale, by=by(request))
 
 
 @router.delete("/{cid}/results/{rid}")
-def remove_result(cid: str, rid: str):
+def remove_result(cid: str, rid: str, request: Request):
     with _answer():
-        return campaigns.remove_result(cid, rid)
+        return campaigns.remove_result(cid, rid, by=by(request))
 
 
 @router.post("/{cid}/proposals/{pid}/not-measured")
-def not_measured(cid: str, pid: str, q: MarkQ):
+def not_measured(cid: str, pid: str, q: MarkQ, request: Request):
     with _answer():
-        return campaigns.mark_not_measured(cid, pid, q.undo)
+        return campaigns.mark_not_measured(cid, pid, q.undo, by=by(request))
 
 
 @router.post("/{cid}/transfer/check")
@@ -311,7 +318,7 @@ def transfer_check(cid: str, d: campaigns.Data = Depends(data)):
 @router.post("/{cid}/transfer")
 def transfer(cid: str, q: TransferQ, request: Request, d: campaigns.Data = Depends(data)):
     with _answer():
-        res = campaigns.transfer(cid, d, q.ids, q.skip_duplicates)
+        res = campaigns.transfer(cid, d, q.ids, q.skip_duplicates, by=by(request))
     res["models"] = _refit(request) if res.get("added") else None
     return res
 

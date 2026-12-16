@@ -72,12 +72,14 @@ class FakeService:
     def __init__(self, ds, d):
         self.ds, self.d, self.spec = ds, d, None
         self.prepared = []
+        self.checks = []                  # the check argument of status and predict: False = no refit started
         self.use_own, self.own_factor = False, 3.0
 
     def training_status(self, sn=None):
         return {"use_own": self.use_own, "own_factor": self.own_factor, "stale": False, "refit_seconds": None}
 
-    def status(self):
+    def status(self, check=True):
+        self.checks.append(check)
         return {"build": "test", "ready_models": ["knn"], "calibrated": True, "preparing": bool(self.prepared),
                 "steps": [], "models": [{"name": "knn", "ready": True}], "default_models": ["knn"],
                 "training": self.training_status()}
@@ -92,7 +94,8 @@ class FakeService:
     def unavailable(self, names):
         return {n: None for n in names if n != "knn"}
 
-    def predict(self, items, names):
+    def predict(self, items, names, check=True):
+        self.checks.append(check)
         if not items:
             raise ValueError("No compound given.")
         return {"records": [{"input": it, "prediction": 1.0} for it in items], "models": names,
@@ -157,8 +160,9 @@ class FakePage(threading.Thread):
     it shows, applies it to its state and answers. `shows`: a level the page shows instead of the server's (a page
     that has not polled since the user lowered the level)."""
 
-    def __init__(self, c, page="data", state=None, shows=None):
+    def __init__(self, c, page="data", state=None, shows=None, allow=None):
         super().__init__(daemon=True)
+        self.allow, self.asked = allow, []
         self.c, self.page, self.state, self.shows = c, page, dict(state or {}), shows
         self.sid, self.notes, self.got = None, [], []
         self.halt = threading.Event()
@@ -179,6 +183,11 @@ class FakePage(threading.Thread):
                 elif cmd["kind"] == "note":
                     self.notes.append(cmd["text"])
                     body.update(done=True, applied=["note"])
+                elif cmd["kind"] == "ask":                   # the user's click on the page's own button
+                    self.asked.append(cmd["path"])
+                    if self.allow is None:
+                        continue                             # nobody answers
+                    body.update(done=True, allowed=self.allow)
                 else:
                     if cmd["kind"] == "open":
                         self.page, self.state = cmd["page"], {}
@@ -269,7 +278,8 @@ def test_without_the_header_nothing_changes(c):
     """The pages (no agent header) work at every level, also off, and are not listed."""
     set_level(c, "off")
     r = c.post("/api/campaigns", json={"name": "by hand", "target": TARGET}, headers=H)
-    assert r.status_code == 200 and "log" not in campaigns._read(r.json()["id"])
+    camp = campaigns._read(r.json()["id"])
+    assert r.status_code == 200 and camp["created_by"] == "user" and [e["by"] for e in camp["log"]] == ["user"]
     assert c.get("/api/own/batches").status_code == 200
     assert c.get("/api/agent/activity", headers=H).json()["entries"] == []
     assert refused(c.get("/api/campaigns", headers=AG))["level"] == "off"
@@ -345,29 +355,68 @@ def test_a_page_that_does_not_answer(c, app, page):
 
 
 # ============================================================================================== files
-def test_the_rule_for_files(c, app, tmp_path, monkeypatch):
+def test_paths_are_checked_from_their_text_alone(monkeypatch):
+    """A network share, a device path or name, a stream or a relative path is refused before any call on the file
+    system (the checks touch nothing: os.stat would fail the test)."""
+    from excorr_workbench.routes_agent import path_problem
+    monkeypatch.setattr("os.stat", lambda *a, **k: pytest.fail("the file system was asked"))
+    for bad, why in [(r"\\host\share\x.csv", "network"), ("//host/share/x.csv", "network"),
+                     (r"\\?\C:\x.csv", "network"), (r"\\.\COM1", "network"), (r"C:\x\NUL.csv", "device"),
+                     (r"C:\x\com1.txt", "device"), (r"C:\x\a.csv:hidden", "colon"), ("a.csv", "full path"),
+                     (r"C:\x\a.exe", "endings"), ("", "not a path"), ("C:\\x\n.csv", "not a path")]:
+        problem, _ = path_problem(bad)
+        assert why in problem, (bad, problem)
+    assert path_problem(r"C:\data\..\x\my samples.xlsx") == ("", r"C:\x\my samples.xlsx")
+
+
+def test_the_rule_for_files(c, app, tmp_path, monkeypatch, page):
     f = tmp_path / "my samples.csv"
     f.write_text("SMILES,IE\n" + NEW1 + ",80\nCCO,10\n", encoding="utf-8")
     body = {"path": str(f)}
     assert refused(c.post("/api/agent/own/read", json=body, headers=AG))["needs"] == "edit"      # level steer
     set_level(c, "edit")
+    monkeypatch.setattr(agent, "ASK_WAIT", 0.5)
+    # no page to ask: refused, nothing read
+    read = []
+    real = own.read_table
+    monkeypatch.setattr(own, "read_table", lambda *a, **k: read.append(a) or real(*a, **k))
+    r = refused(c.post("/api/agent/own/read", json=body, headers=AG))
+    assert r and "no page of the workbench is open" in r["message"] and "allows it once in the page" in r["message"]
+    assert read == []
+    # the user refuses, or does not answer: refused
+    p = page(page="own", allow=False)
+    assert "the user refused it" in refused(c.post("/api/agent/own/read", json=body, headers=AG))["message"]
+    assert p.asked == [str(f)] and read == []
+    p.allow = None
+    assert "did not answer" in refused(c.post("/api/agent/own/read", json=body, headers=AG))["message"]
+    # the user allows it once: read, once (the next call asks again)
+    p.allow = True
     r = c.post("/api/agent/own/read", json=body, headers=AG)
-    assert r.status_code == 200 and r.json()["rows"] == 2 and r.json()["source"] == str(f)
-    assert r.json()["mapping"] == {"isomeric_SMILES": 0, "IE": 1}
+    assert r.status_code == 200 and r.json()["rows"] == 2 and r.json()["source"] == str(f) and len(read) == 1
+    assert r.json()["mapping"] == {"isomeric_SMILES": 0, "IE": 1} and len(p.asked) == 3
     assert not files.was_chosen(str(f))                    # read once: not a path chosen in a dialog
+    entry = c.get("/api/agent/activity", headers=H).json()["entries"][0]
+    assert str(f) in entry["text"] and "allowed once by the user" in entry["text"] and entry["outcome"] == "done"
+    p.allow = False
+    assert refused(c.post("/api/agent/own/read", json=body, headers=AG))
+    # a file the user chose in a dialog of this session needs no question
+    files._CHOSEN.add(files._norm(str(f)))
+    assert c.post("/api/agent/own/read", json=body, headers=AG).status_code == 200 and len(p.asked) == 4
+    files._CHOSEN.clear()
     assert c.post("/api/own/read", json=body, headers=H).status_code == 403     # the page's route still asks for one
     assert refused(c.post("/api/own/read", json=body, headers=AG))
-    entry = c.get("/api/agent/activity", headers=H).json()["entries"][1]        # before the refused one
-    assert str(f) in entry["text"] and entry["outcome"] == "done" and entry["request"] == "POST /api/agent/own/read"
-    other = tmp_path / "notes.json"
-    other.write_text("{}", encoding="utf-8")
-    bad = c.post("/api/agent/own/read", json={"path": str(other)}, headers=AG)
-    assert bad.status_code == 400 and "Only tables" in bad.json()["detail"]
-    assert str(other) in c.get("/api/agent/activity", headers=H).json()["entries"][0]["text"]
-    # rows inline, within the import's limits; the route is for the agent only
+    # refused from the text alone: no question, no read
+    for bad in (r"\\evil\share\x.csv", str(tmp_path / "notes.json")):
+        r = c.post("/api/agent/own/read", json={"path": bad}, headers=AG)
+        assert r.status_code == 400 and "is not read" in r.json()["detail"]
+    assert len(p.asked) == 4 and len(read) == 2
+    # the campaign is checked before anything else
+    assert c.post(f"/api/agent/campaigns/{CID}/table", json=body, headers=AG).status_code == 404
+    assert len(p.asked) == 4
+    # rows inline need no question, within the import's limits; the routes are for the agent only
     ok = c.post("/api/agent/own/read", json={"columns": ["SMILES", "IE"], "rows": [[NEW1, 80], ["CCO", 10]]},
                 headers=AG).json()
-    assert ok["rows"] == 2 and ok["source"] == "rows given by the agent"
+    assert ok["rows"] == 2 and ok["source"] == "rows given by the agent" and len(p.asked) == 4
     monkeypatch.setattr(own, "MAX_ROWS", 1)
     assert c.post("/api/agent/own/read", json={"columns": ["SMILES", "IE"], "rows": [[NEW1, 80], ["CCO", 10]]},
                   headers=AG).status_code == 400
@@ -476,17 +525,44 @@ def test_tool_answers_when_refused_or_the_app_is_down(c, t, ds):
 
 
 def test_workspace_state_tells_the_level(c, ds, monkeypatch):
+    """Every request of the MCP process carries the agent header; at off the state says only that the app runs and
+    that the user switched the agent off (no version, no data hash), and tools_now lists what the level allows."""
+    seen = []
+    real = agent_tools.ClientApp.call
+
+    def spy(self, method, path, body=None, tool="", timeout=60.0):
+        seen.append(path)
+        return real(self, method, path, body, tool, timeout)
+    monkeypatch.setattr(agent_tools.ClientApp, "call", spy)
+    monkeypatch.setattr(mcp_server, "probe_web", lambda *a, **k: pytest.fail("probed without the agent's way"))
     wb = Workbench(dataset=ds, web_url=NOWHERE)
     wb.app = agent_tools.ClientApp(c)
     tools = Tools(wb)
-    assert tools.get_workspace_state()["agent"]["level"] is None            # nothing answers at NOWHERE
-    monkeypatch.setattr(mcp_server, "probe_web", lambda url, timeout=0.5: {"running": True, "url": url})
+    st = tools.get_workspace_state()                                      # level steer
+    assert st["web_app"]["running"] and st["web_app"]["version"] and st["agent_level"] == "steer"
+    assert "set_view" in st["tools_now"] and "campaign_create" not in st["tools_now"]
     set_level(c, "off")
+    seen.clear()
     st = tools.get_workspace_state()
-    assert st["agent"]["level"] == "off" and st["agent_level"] == "off" and "page header" not in st["agent"]["text"]
-    assert "campaign_create" in st["tools_now"] and "page Predict" in st["models"]
+    assert st["agent"]["level"] == "off" and st["agent_level"] == "off"
+    assert set(st["web_app"]) == {"running", "url", "note"} and "switched the agent off" in st["web_app"]["note"]
+    assert seen == ["/api/agent/level"] and "pages" not in st["tools_now"] and "guide" in st["tools_now"]
+    assert all(e["request"].startswith("GET /api/agent/level") for e in
+               c.get("/api/agent/activity", headers=H).json()["entries"][:1])
     text = mcp_server.campaign_walkthrough_text(tools, "find a copper inhibitor")
     assert "find a copper inhibitor" in text and "level the user set: off" in text and "campaign_propose" in text
+
+
+def test_probe_web_sends_the_agent_header(monkeypatch):
+    got = []
+
+    class Opener:
+        def open(self, req, timeout=0):
+            got.append(dict(req.header_items()))
+            raise mcp_server.urllib.error.HTTPError(req.full_url, 403, "refused", {}, None)
+    monkeypatch.setattr(mcp_server.urllib.request, "build_opener", lambda *a: Opener())
+    out = mcp_server.probe_web("http://127.0.0.1:1")
+    assert out["running"] and "version" not in out and got[0].get("X-excorr-agent") == "1"
 
 
 # ============================================================================================== a whole campaign
@@ -547,6 +623,8 @@ def script(c, t):
     return out, cid
 
 
+LOGGED = ["campaign_create", "campaign_pool", "campaign_settings", "campaign_propose", "campaign_result",
+          "campaign_not_measured", "campaign_transfer"]
 NEEDS = {"campaign_create": "edit", "campaign_pool": "edit", "campaign_settings": "edit", "open_page": "steer",
          "campaign_propose": "run", "job_status": "look", "campaign_get": "look", "campaign_result": "edit",
          "campaign_not_measured": "edit", "campaign_transfer check": "look", "campaign_transfer": "edit"}
@@ -560,14 +638,15 @@ def test_a_campaign_through_the_tools(c, t, page):
     assert p.page == "al" and p.state == {"campaign": cid, "section": "pool"}
     camp = campaigns._read(cid)
     assert camp["created_by"] == "agent" and camp["results"][0]["by"] == "agent"
-    assert all(e["by"] == "agent" and e["tool"] for e in camp["log"])
-    assert [e["tool"] for e in camp["log"]] == ["campaign_create", "campaign_pool", "campaign_settings",
-                                                "campaign_propose", "campaign_result", "campaign_not_measured",
-                                                "campaign_transfer"]
+    assert [e["by"] for e in camp["log"]] == ["agent"] * len(LOGGED)
+    assert [e["what"].split(" ")[0] for e in camp["log"]] == ["created", "set", "changed", "proposed", "entered",
+                                                              "marked", "added"]
+    assert camp["proposals"][1]["marked_by"] == "agent" and camp["rounds"][0]["by"] == "agent"
     assert camp["results"][0]["transferred"]["own_id"]
     b = own.batches()
-    assert len(b) == 1 and b[0]["by"] == "agent" and b[0]["origin"] == f"campaign:{cid}"
-    assert len(own.samples()) == 1                      # the measured result only, never the placeholder
+    assert len(b) == 1 and b[0]["by"] == "agent" and b[0]["origin"] == f"campaign:{cid}" and b[0]["by_agent"] == 1
+    s = own.samples()
+    assert len(s) == 1 and "value entered by an agent" in s["messages"].iloc[0]     # the measured result only
 
 
 @pytest.mark.parametrize("level", ["off", "look", "steer", "edit"])
@@ -580,12 +659,13 @@ def test_the_same_campaign_refused_at_the_right_steps(c, t, page, level):
     for name, was in steps:
         assert was == (agent.rank(level) < agent.rank(NEEDS[name])), (level, name)
     camp = campaigns._read(cid)
-    tools_logged = [e["tool"] for e in camp.get("log", [])]
-    assert tools_logged == [n for n, was in steps if not was and NEEDS[n] in ("edit", "run")
-                            and n not in ("campaign_transfer check",)]
-    assert ("created_by" in camp) == (agent.rank(level) >= agent.rank("edit"))
-    assert all(r.get("by") == ("agent" if level == "edit" else None) for r in camp["results"])
-    assert [x.get("by") for x in own.batches()] == (["agent"] if level == "edit" else [None])
+    who = {n: "user" if was else "agent" for n, was in steps}
+    assert [e["by"] for e in camp["log"]] == [who[n] for n in LOGGED]          # each change says who made it
+    assert camp["created_by"] == who["campaign_create"]
+    assert [r["by"] for r in camp["results"]] == [who["campaign_result"]]
+    assert [x["by"] for x in own.batches()] == [who["campaign_transfer"]]
+    # a value the agent entered keeps saying so after the user transferred it (none at these levels)
+    assert all("agent" not in m for m in own.samples()["messages"]) == (who["campaign_result"] == "user")
 
 
 def test_the_tools_through_the_protocol(c, ds):
@@ -607,3 +687,160 @@ def test_the_tools_through_the_protocol(c, ds):
             p = await cl.get_prompt("campaign_walkthrough", {"goal": "steel in HCl"})
             assert "steel in HCl" in p.messages[0].content.text
     anyio.run(session)
+
+
+# ============================================================================================== audit of stage 4
+def test_an_empty_agent_header_is_the_agent(c):
+    set_level(c, "off")
+    r = c.get("/api/campaigns", headers={"X-ExCorr": "1", "X-ExCorr-Agent": ""})
+    assert refused(r) and refused(r)["level"] == "off"
+
+
+# what each page sends on load (web/*.js); after an agent's open (agent.js: `arrived`) these carry the agent header
+PAGE_LOAD = {
+    "data": [("GET", "/api/meta"), ("GET", "/api/view/own"), ("POST", "/api/query")],
+    "map": [("GET", "/api/meta"), ("GET", "/api/view/own"), ("GET", "/api/map/status"), ("POST", "/api/map/points"),
+            ("POST", "/api/query")],
+    "predict": [("GET", "/api/meta"), ("GET", "/api/predict/options"), ("GET", "/api/predict/materials"),
+                ("GET", "/api/predict/status"), ("POST", "/api/predict/check"), ("POST", "/api/predict/prepare")],
+    "own": [("GET", "/api/meta"), ("GET", "/api/own/state"), ("GET", "/api/own/batches"),
+            ("GET", "/api/predict/status")],
+    "al": [("GET", "/api/meta"), ("GET", "/api/predict/options"), ("GET", "/api/predict/materials"),
+           ("POST", "/api/query"), ("GET", "/api/campaigns"), ("GET", "/api/campaigns/{cid}"),
+           ("GET", "/api/campaigns/{cid}/map"), ("GET", "/api/campaigns/checks")],
+}
+BODIES = {"/api/query": {"filters": {}, "size": 1}, "/api/map/points": {"filters": {}},
+          "/api/predict/check": {"items": [{"smiles": "CCO"}]}, "/api/predict/prepare": {"models": ["gp"]}}
+
+
+def test_what_a_page_does_on_the_agents_behalf_is_the_agents(ds, d, tmp_path, monkeypatch):
+    """The confused deputy: the requests a page sends on load, sent as agent.js sends them after an agent opened the
+    page (with the agent header) at level steer: the reads answer, nothing starts work. Predict's preparation of the
+    models (level run) is refused, the map's layout is not computed, the models' status starts no refit; the same
+    requests of the user (no header) start them."""
+    from excorr_workbench import space
+    started = []
+    monkeypatch.setattr(space.MapData, "_compute", lambda self, layout: started.append("map"))
+    a = server.create_app(ds)
+    a.state.prediction = svc = FakeService(ds, d)
+    a.dependency_overrides[routes_campaigns.data] = lambda: campaigns.Data(ds, d)
+    cl = TestClient(a, base_url="http://127.0.0.1")
+    cid = campaigns.create("x", target=TARGET)["id"]
+    set_level(cl, "steer")
+    for page_, reqs in PAGE_LOAD.items():
+        for method, path in reqs:
+            r = cl.request(method, path.replace("{cid}", cid), json=BODIES.get(path), headers=AG)
+            if path == "/api/predict/prepare":
+                assert refused(r)["needs"] == "run", page_
+            else:
+                assert not refused(r), (page_, path, r.text[:200])
+                assert r.status_code in (200, 409), (page_, path, r.status_code)
+    assert started == [] and svc.prepared == [] and set(svc.checks) == {False}
+    assert cl.get("/api/map/status", headers=AG).json()["state"] == "idle"
+    assert "not prepared" in cl.post("/api/map/points", json={"filters": {}}, headers=AG).json()["detail"]
+    # the user's own load starts them, and so does an agent at level run
+    svc.checks.clear()
+    assert cl.get("/api/map/status").json()["state"] == "computing" and started == ["map"]
+    cl.post("/api/predict/prepare", json={"models": ["gp"]}, headers=H)
+    cl.get("/api/predict/status")
+    set_level(cl, "run")
+    cl.get("/api/predict/status", headers=AG)
+    assert svc.prepared == [["gp"]] and svc.checks and False not in svc.checks
+
+
+def test_the_pages_act_on_the_agents_behalf():
+    """agent.js sends the page's requests with the agent header while it handles a command and after an agent's
+    navigation until the user's own input; Predict never takes the model choice from the agent; nothing in an apply
+    handler stores more than the view."""
+    from excorr_workbench.server import WEB
+    js = (WEB / "agent.js").read_text(encoding="utf-8")
+    assert 'h["X-ExCorr-Agent"] = "1"' in js and "A.arrived = true" in js and "e.isTrusted" in js
+    assert "window.fetch = function" in js and "/^\\/api\\/agent\\//" in js
+    pred = (WEB / "predict.js").read_text(encoding="utf-8")
+    block = pred[pred.index("function agentJoin()"):pred.index("end agent (stage 4)")]
+    assert "chosen =" not in block and "the user chooses the models" in block
+    for page_ in ("browse", "map", "predict", "own", "al"):
+        src = (WEB / f"{page_}.js").read_text(encoding="utf-8")
+        block = src[src.index("function agentJoin()"):src.index("end agent (stage 4)", src.index("function agentJoin()"))]
+        assert "localStorage" not in block and "EXR.store.set" not in block, page_
+
+
+def test_the_marks_are_written_with_the_change(c, t, page, monkeypatch):
+    set_level(c, "edit")
+    cid = c.post("/api/campaigns", json={"name": "marks", "target": TARGET}, headers=H).json()["id"]
+    r = c.post(f"/api/campaigns/{cid}/results", json={"value": 50, "smiles": NEW1}, headers=H).json()["result"]
+    assert r["by"] == "user"
+    # the agent corrects the user's value: who, when, before and after
+    assert t.campaign_result(cid, 51, result=r["id"])["done"]
+    camp = campaigns._read(cid)
+    res = camp["results"][0]
+    assert res["by"] == "user" and res["changed_by"] == "agent" and res["IE"] == 51
+    assert res["history"][0]["by"] == "agent" and res["history"][0]["old"]["IE"] == 50
+    assert res["history"][0]["new"]["IE"] == 51
+    assert camp["log"][-1]["by"] == "agent" and "corrected result r1" in camp["log"][-1]["what"]
+    assert "50" in camp["log"][-1]["what"] and "51" in camp["log"][-1]["what"]
+    # results from a table the agent gave
+    tok = c.post(f"/api/agent/campaigns/{cid}/table", json={"columns": ["SMILES", "IE"], "rows": [[NEW2, 70]],
+                                                             "value": True}, headers=AG).json()
+    out = c.post(f"/api/campaigns/{cid}/results/table", json={"token": tok["token"], "mapping": tok["mapping"]},
+                 headers=AG).json()
+    assert out["added"] == 1
+    camp = campaigns._read(cid)
+    assert [x["by"] for x in camp["results"]] == ["user", "agent"]
+    # the user transfers: the import and the sample say that one value was entered by an agent
+    tr = c.post(f"/api/campaigns/{cid}/transfer", json={}, headers=H).json()
+    assert tr["added"] == 2
+    b = own.batches()[0]
+    assert b["by"] == "user" and b["by_agent"] == 1 and "1 of these 2 values were entered by an agent" in b["note"]
+    msgs = dict(zip(own.samples()["isomeric_SMILES"], own.samples()["messages"]))
+    assert "value entered by an agent" in msgs[NEW2] and "agent" not in msgs[NEW1]
+
+
+def test_a_failed_write_fails_the_agents_change(c, t, monkeypatch):
+    """The mark is part of the change: when the write fails, neither change nor mark exists, and the agent is told."""
+    set_level(c, "edit")
+    cid = c.post("/api/campaigns", json={"name": "w", "target": TARGET}, headers=H).json()["id"]
+
+    def broken(*a, **k):
+        raise own.StoreUnavailable("held by another program")
+    with monkeypatch.context() as m:
+        m.setattr(campaigns, "_write", broken)
+        out = t.campaign_result(cid, 40, smiles=NEW1)
+    assert out["done"] is False and "held by another program" in out["message"]
+    assert campaigns._read(cid)["results"] == []
+    assert c.get("/api/agent/activity", headers=H).json()["entries"][0]["outcome"] == "error"
+
+
+def test_hostile_polls_do_not_break_steering(c, app):
+    raw = ('{"sid": "x1", "page": "data", "used": Infinity, "state": {"a": NaN}, "words": "' + "w" * 5000 + '", '
+           '"focused": true}')
+    r = c.post("/api/agent/sessions/poll", content=raw, headers={**H, "Content-Type": "application/json"})
+    assert r.status_code == 200
+    c.post("/api/agent/sessions/poll", content='{"sid": "x2", "page": "map", "used": -1e308}',
+           headers={**H, "Content-Type": "application/json"})
+    pages = c.get("/api/agent/state", headers=AG).json()["pages"]
+    one = next(p for p in pages if p["session"] == "x1")
+    assert len(one["words"]) == agent.WORDS_MAX and "no JSON" in one["state"]["note"] and one["last_used"] is None
+    big = c.post("/api/agent/sessions/poll", json={"sid": "x3", "page": "al", "state": {"k": "v" * 30000}},
+                 headers=H)
+    assert big.status_code == 200
+    st = next(p for p in c.get("/api/agent/state", headers=AG).json()["pages"] if p["session"] == "x3")
+    assert "at most" in st["state"]["note"]
+
+
+def test_the_change_line_names_few_keys(c, page):
+    p = page(page="data")
+    state = {f"key{i}_" + "x" * 50: i for i in range(20)}
+    c.post("/api/agent/command", json={"kind": "apply", "state": state}, headers=AG)
+    say = p.got[-1]["say"]
+    assert len(say) < 300 and "and 14 more" in say
+
+
+def test_tools_answer_a_sentence_on_any_failure(c, t, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("Out of range float values are not JSON compliant")
+    monkeypatch.setattr(agent_tools.ClientApp, "call", boom)
+    out = t.predict([{"smiles": "CCO", "conc": float("nan")}])
+    assert out["done"] is False and "could not complete" in out["message"]
+    monkeypatch.setattr(agent_tools.ClientApp, "call", lambda *a, **k: (200, {"unexpected": True}))
+    assert t.own_imports()["done"] is False and t.models_status()["done"] is False

@@ -313,10 +313,13 @@ class Service:
                                "alone and is not recomputed with your samples"}
 
     # ------------------------------------------------------------------ state
-    def status(self) -> dict:
-        """The state for the page, from one snapshot (_snapshot): ready_models are those of a set that answers."""
+    def status(self, check: bool = True) -> dict:
+        """The state for the page, from one snapshot (_snapshot): ready_models are those of a set that answers.
+        check=False (an agent below the level run): a change of the store or the settings is reported (training:
+        stale), not acted on."""
         from .modeling import predict
-        self._check()
+        if check:
+            self._check()
         sn = self._snapshot()
         now = time.monotonic()
         steps = []
@@ -683,12 +686,14 @@ class Service:
         return set(voc["metals"]) if voc else set()
 
     # ------------------------------------------------------------------ predicting
-    def predict(self, items, names) -> dict:
+    def predict(self, items, names, check: bool = True) -> dict:
         """Records of uncertainty.assess for the items (dicts of predict.build_queries' fields). A model asked for
-        that the ready set does not have is never dropped silently: not_available [{model, label, reason}]."""
+        that the ready set does not have is never dropped silently: not_available [{model, label, reason}].
+        check=False: as status."""
         from . import materials
         from .modeling import predict, uncertainty
-        self._check()
+        if check:
+            self._check()
         act = self.active                          # the ready training set; a refit swaps it, never half
         if act is None or act.ref is None:
             raise ValueError("The models are being prepared; the page shows the progress.")

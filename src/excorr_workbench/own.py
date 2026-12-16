@@ -1385,11 +1385,13 @@ DUPLICATE_RULE = ("Same compound (first block of the InChIKey), base metal, medi
 
 def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_duplicates: bool = True,
         label: str = "", origin: str = "import", data_path=None, cache: dict | None = None,
-        release_key=None) -> dict:
+        release_key=None, by: str | None = None, row_notes: dict | None = None) -> dict:
     """Add the usable rows of the table as one batch. Returns {"batch": entry, "added": n, "added_rows": [row
     numbers], "skipped": {"duplicates": [...], "refused": [...]}, "message": text}. data_path: the loaded release
     file, never inside the store folder (checked). StoreUnavailable when the store cannot be read or written now
-    (nothing changed)."""
+    (nothing changed). by: "agent" when an agent adds them (the routes pass it), else the user; the import record
+    says who ("by") and every sample added by an agent says so in its bookkeeping field `messages`. row_notes: {row
+    number of the table: a note for that sample's `messages`} (a transfer: "value entered by an agent")."""
     if data_path is not None and pathlib.Path(data_path).resolve().parent == store_dir().resolve():
         raise ValueError("The store of your samples may not be the folder of the release table.")
     prep = Prepared(table, mapping, release, cache, release_key)
@@ -1412,7 +1414,13 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
                     "refused": refused}, "message": f"Nothing added: {why}."}
         now = datetime.datetime.now().astimezone()
         bid = f"{now:%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
-        new = _sample_rows(prep, take, bid, now.isoformat(timespec="seconds"), origin)
+        notes = dict(row_notes or {})
+        if by == "agent":
+            for i in take:
+                line = table.lines[i]
+                notes[line] = "; ".join(x for x in ("added by an agent", notes.get(line)) if x)
+        new = _sample_rows(prep, take, bid, now.isoformat(timespec="seconds"), origin, notes)
+        by_agent = sum(1 for i in take if table.lines[i] in notes and "agent" in notes[table.lines[i]])
         entry = {"id": bid, "label": label or table.file, "file": table.file, "sheet": table.sheet,
                  "added_at": now.isoformat(timespec="seconds"), "origin": origin, "rows": len(take),
                  "rows_in_file": len(table),
@@ -1420,7 +1428,12 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
                  "columns": {t: j for t, j in prep.mapping.items()},
                  "header_row": table.header_row,
                  "discarded_columns": [h for j, h in enumerate(table.columns) if j not in set(prep.mapping.values())],
-                 "skipped": {"duplicates": len(skipped_dup), "refused": len(refused)}}
+                 "skipped": {"duplicates": len(skipped_dup), "refused": len(refused)},
+                 "by": "agent" if by == "agent" else "user"}
+        if by_agent:
+            entry["by_agent"] = by_agent
+            entry["note"] = (f"{by_agent} of these {len(take)} values were "
+                             + ("added by an agent" if by == "agent" else "entered by an agent") + ".")
         all_rows = pd.concat([own_rows, new], ignore_index=True) if len(own_rows) else new
         _write_samples(all_rows)
         entries = _read_batches()
@@ -1435,12 +1448,16 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
             "skipped": {"duplicates": skipped_dup, "refused": refused}, "message": "; ".join(parts) + "."}
 
 
-def _sample_rows(prep: Prepared, take: list[int], bid: str, when: str, origin: str) -> pd.DataFrame:
+def _sample_rows(prep: Prepared, take: list[int], bid: str, when: str, origin: str,
+                 notes: dict | None = None) -> pd.DataFrame:
     q = prep.q.iloc[take].reset_index(drop=True).copy()
     q["paper_group"] = f"own:{bid}"
     lines = [prep.table.lines[i] for i in take]
+    notes = notes or {}
     out = pd.DataFrame({"own_id": [f"{bid}:{r}" for r in lines], "batch": bid, "row": lines, "added_at": when,
-                        "origin": origin, "messages": [" | ".join(prep.msgs[i]) for i in take]})
+                        "origin": origin, "messages": [" | ".join(list(prep.msgs[i]) + ([notes[line]] if notes.get(line)
+                                                                                       else []))
+                                                       for i, line in zip(take, lines)]})
     out = pd.concat([out, q], axis=1)
     for t in KEPT_AS_GIVEN:
         out[t] = prep.given[t].iloc[take].to_numpy() if t in prep.given else ""

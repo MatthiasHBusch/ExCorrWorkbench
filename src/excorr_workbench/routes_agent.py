@@ -1,7 +1,8 @@
 """API of the agent (stage 4, agent.py): the level (set only by the page), the page sessions, the activity list, the
 commands that steer the open page, and the three routes an agent needs beside those of the pages: a table for your
 samples or for a campaign given as rows or as a file path, and a prediction that never starts a preparation."""
-import pathlib
+import os
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -96,6 +97,7 @@ def poll(q: PollQ, request: Request):
 class ResultQ(BaseModel):
     cid: str
     done: bool = False
+    allowed: bool = False                       # the answer to `ask`: the user clicked "Allow once"
     message: str = Field("", max_length=2000)
     applied: list[str] = Field(default_factory=list)
     refused: list[str] = Field(default_factory=list)
@@ -146,7 +148,8 @@ def _page_key(name) -> str | None:
 def _said(q: CommandQ, page: str | None) -> str:
     if q.kind == "note":
         return f"showed the note \"{(q.text or '')[:80]}\""
-    keys = ", ".join(sorted((q.state or {}).keys())) or "nothing"
+    names = sorted(str(k)[:30] for k in (q.state or {}).keys())
+    keys = ", ".join(names[:6]) + (f" and {len(names) - 6} more" if len(names) > 6 else "") or "nothing"
     if q.kind == "open":
         return f"opened the page {agent.PAGE_NAMES.get(page, page)}" + (f" with {keys}" if q.state else "")
     return f"set {keys} on the page"
@@ -208,10 +211,73 @@ class TableQ(BaseModel):
     value: bool = False
 
 
+DEVICE = re.compile(r"^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$|clock\$)$",
+                    re.I)
+
+
+def path_problem(text) -> tuple[str, str]:
+    r"""(problem, path) of a path an agent gives, from its text alone: no call on the file system happens before it is
+    accepted. Accepted: a full local path (on Windows with its drive letter), without network shares (\\host\share,
+    //host), device paths (\\?\, \\.\), device names (CON, NUL, COM1, …) or a colon after the drive (an
+    alternate data stream), ending in a table ending of the import. problem "" when accepted; path normalised."""
+    s = str(text or "").strip().strip('"').strip("'")
+    if not s or len(s) > 1000 or any(ord(c) < 32 for c in s):
+        return "it is not a path", s
+    if s[:2] in ("\\\\", "//", "\\/", "/\\") or s.startswith("\\??\\"):
+        return "network shares and device paths are not read", s
+    win = re.match(r"^[A-Za-z]:[\\/]", s)
+    if os.name == "nt" and not win:
+        return "give the full path with its drive letter (C:\\...)", s
+    if os.name != "nt" and not (win or s.startswith("/")):
+        return "give the full path", s
+    rest = s[2:] if win else s
+    if ":" in rest:
+        return "a colon inside the path is not read", s
+    for part in re.split(r"[\\/]+", rest):
+        if DEVICE.match(part.split(".")[0].rstrip(" ")):
+            return f"{part!r} is a device name", s
+    norm = os.path.normpath(s)
+    suffix = os.path.splitext(norm)[1].lower()
+    if suffix not in own.SUFFIXES:
+        return f"only tables with the endings {', '.join(own.SUFFIXES)} are read", norm
+    return "", norm
+
+
+def _allowed(path: str, request: Request) -> str:
+    """Why the user allows the agent to read this file, or HTTPException 403: the user chose the very file in a file
+    dialog of this session, or the user clicked "Allow once" in the question the page shows now (`ask` over the page
+    sessions; no page open or no answer within agent.ASK_WAIT: refused)."""
+    from . import files
+    if files.was_chosen(path):
+        return "chosen by the user in a file dialog of this session"
+    h = hub(request)
+    cmd = {"kind": "ask", "needs": "edit", "path": path, "expires": agent.ASK_WAIT,
+           "say": f"asked to read the file {path}"}
+    rec, err = h.sessions.send(None, cmd)
+    why = None
+    if rec is None:
+        why = "no page of the workbench is open to ask the user"
+    else:
+        res = h.sessions.wait(rec["cid"], agent.ASK_WAIT)
+        if res is None:
+            why = f"the user did not answer within {agent.ASK_WAIT:g} s"
+        elif not (res.get("done") and res.get("allowed")):
+            why = "the user refused it" if res.get("done") else (res.get("message") or "the page refused it")
+    if why:
+        raise HTTPException(403, {"refused": True, "what": f"read the file {path}", "needs": "the user's permission",
+                                  "level": agent.level(),
+                                  "message": f"Refused: reading the file {path} needs the user's permission, and "
+                                             f"{why}. The user allows it once in the page (a question with the full "
+                                             "path), or chooses the file in a file dialog of the workbench. Nothing "
+                                             "was read."})
+    return "allowed once by the user in the page"
+
+
 def _agent_table(q: TableQ, request: Request) -> tuple[own.Table, str]:
-    """The table an agent gives: rows inline (columns + rows, the import's limits), or a file path with a table
-    ending of the import (read once; it is not added to the paths chosen in a dialog, files.was_chosen). Returns
-    (table, where) and puts the full path into the activity list."""
+    """The table an agent gives: rows inline (columns + rows, the import's limits), or a file path: a local path
+    with a table ending of the import (path_problem, from the text alone) that the user allows (_allowed), read once
+    (it is not added to the paths chosen in a dialog, files.was_chosen). Returns (table, where) and puts the full
+    path into the activity list."""
     info = info_of(request)
     if not is_agent(request):          # the page reads only files chosen in its file dialog (files.was_chosen)
         raise HTTPException(403, "This route is for the agent; the page reads tables through its file dialog.")
@@ -232,18 +298,20 @@ def _agent_table(q: TableQ, request: Request) -> tuple[own.Table, str]:
         return t, "rows given by the agent"
     if not q.path:
         raise HTTPException(400, "Give rows (columns and rows) or the path of a table file.")
-    p = pathlib.Path(str(q.path).strip().strip('"'))
-    if p.suffix.lower() not in own.SUFFIXES:
-        info["did"] = f"{info.get('what')}: refused the file {p} (not a table ending of the import)"
-        raise HTTPException(400, f"Only tables with the endings {', '.join(own.SUFFIXES)} are read; not {p.name}.")
-    info["did"] = f"{info.get('what')}: read the file {p}"
+    problem, p = path_problem(q.path)
+    if problem:
+        info["did"] = f"{info.get('what')}: refused the path {p[:300]} ({problem})"
+        raise HTTPException(400, f"The path {p[:300]} is not read: {problem}.")
+    info["did"] = f"{info.get('what')}: asked the user to allow the file {p}"
+    how = _allowed(p, request)
+    info["did"] = f"{info.get('what')}: read the file {p} ({how})"
     try:
-        t = own.read_table(str(p), q.sheet, q.header_row)
+        t = own.read_table(p, q.sheet, q.header_row)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
     except Exception as e:                                   # noqa: BLE001 - a file the readers choke on
         raise HTTPException(400, f"The table cannot be read: {type(e).__name__}: {e}") from None
-    return t, str(p)
+    return t, p
 
 
 @router.post("/own/read")
@@ -264,6 +332,14 @@ def campaign_table(cid: str, q: TableQ, request: Request, ds: Dataset = Depends(
     """As /api/campaigns/{cid}/table (a token for the pool or for results), for a table the agent gives."""
     from . import campaigns
     from .routes_campaigns import TABLES
+    if not is_agent(request):
+        raise HTTPException(403, "This route is for the agent; the page reads tables through its file dialog.")
+    try:                                                     # the campaign first, before anything is read
+        campaigns._read(cid)
+    except KeyError:
+        raise HTTPException(404, f"No campaign {cid!r}.") from None
+    except campaigns.CampaignError as e:
+        raise HTTPException(409, str(e)) from None
     t, where = _agent_table(q, request)
     token = TABLES.put(t)
     return campaigns.clean({"token": token, "file": t.file, "source": where, "sheet": t.sheet, "sheets": t.sheets,
@@ -288,6 +364,7 @@ def predict(q: PredictQ, request: Request, ds: Dataset = Depends(dataset)):
         raise HTTPException(409, "None of the models asked for is ready. Preparing them is a computation (the tool "
                                  "prepare_models, level run), or the user opens the page Predict.")
     try:
-        return svc.predict(q.items, names)          # a model that is not ready is listed in not_available
+        # a model that is not ready is listed in not_available; below run a changed store starts no refit
+        return svc.predict(q.items, names, check=agent.rank(agent.level()) >= agent.rank("run"))
     except ValueError as e:
         raise HTTPException(400, str(e)) from None

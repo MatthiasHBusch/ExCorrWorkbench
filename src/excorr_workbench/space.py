@@ -610,9 +610,10 @@ class MapData:
                 self.state = "idle"
         self.start()
 
-    def start(self) -> None:
+    def start(self, compute: bool = True) -> None:
         """Load the stored layout and placements or start computing what is missing; does nothing when that has
-        happened already."""
+        happened already. compute=False (an agent below the level run, agent.py): only what is stored is loaded;
+        nothing is computed and the state stays idle."""
         with self._lock:
             if self.state != "idle":
                 return
@@ -620,6 +621,8 @@ class MapData:
             placed = self._load(lambda: load_placed(self.placed_cache, layout), self.placed_cache) if layout else None
             if placed is not None:
                 self.layout, self.placed, self.state, self.cached = layout, placed, "ready", True
+                return
+            if not compute:
                 return
             self.state, self.started = "computing", time.time()
             self._phase = "placing" if layout else "layout"
@@ -680,4 +683,7 @@ class MapData:
                            "layouts": layout_labels(self.layout)})
             elif self.state == "error":
                 st["message"] = f"The layout of the map could not be computed: {self.error}"
+            elif self.state == "idle":
+                st["message"] = ("The map is not prepared yet: it is computed when the user opens the page Map (or an "
+                                 "agent at the level run asks for it).")
             return st

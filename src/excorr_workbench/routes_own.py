@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from . import __version__, files, mailer, own
 from .data import Dataset
 from .deps import dataset
+from .agent import is_agent
 from .prediction import clean
 
 router = APIRouter(prefix="/api/own")
@@ -128,6 +129,7 @@ def add(q: AddQ, request: Request, ds: Dataset = Depends(dataset)):
     try:
         with _store():
             res = own.add(t, q.mapping, ds.df, skip_duplicates=q.skip_duplicates, label=q.label, data_path=ds.path,
+                          by="agent" if is_agent(request) else None,
                           cache=cache, release_key=ds.sha256)
     except ValueError as e:
         raise HTTPException(400, str(e)) from None

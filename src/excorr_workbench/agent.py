@@ -29,12 +29,18 @@ each command again against the level it shows (agent.js) and answers what it app
 seconds after the last poll.
 
 Every agent request that reaches the routes is listed in the activity list (the newest ACTIVITY_MAX, in memory),
-with what it did or why it was refused; the page shows it behind the header control. Samples and campaigns the agent
-creates or changes are marked in their data: `by: "agent"` in the record of an import (own.py's batches.json) and an
-entry {"at", "by": "agent", "tool", "what"} in the campaign's `log` (a result the agent entered: `by: "agent"`).
+with what it did or why it was refused; the page shows it behind the header control. Who changed the user's data is
+written with the change itself: the routes pass by="agent" for a request with the header to the functions of own.py
+and campaigns.py (the import's record and its samples' messages; a campaign's history `log`, a result's `by` and the
+history of its corrections).
+
+What a page does BECAUSE of an agent command is done as the agent: agent.js sends the page's own requests with the
+header while it handles a command and after a navigation the agent caused, until the user's first own input; so the
+guard decides those too (e.g. the page Predict, which prepares its models on load, cannot start that at level steer).
 """
 import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -63,14 +69,17 @@ LEVEL_TEXT = {
     "steer": "As look, and the agent can change what you see: open a page, set filters, select a compound or row, open "
              "a campaign, fill the rows of Predict (without running them), show you a note.",
     "edit": "As steer, and the agent can change your data: add or remove your samples, create and change campaigns, "
-            "enter results you give it, add results to your data, change the training settings.",
+            "enter results you give it, add results to your data, change the training settings. When your samples "
+            "or the training settings change, the models are fitted again in the background.",
     "run": "As edit, and the agent can start computations: prepare the models, propose a batch, run an uncertainty "
            "check, cancel a job.",
 }
 ACTIVITY_MAX = 200
 SESSION_TTL = 10.0                  # seconds after the last poll
 STATE_MAX = 20_000                  # characters of a page's published state
+WORDS_MAX = 1_000                   # characters of what a page says it shows (words) and of its title: 200
 COMMAND_WAIT = 8.0                  # seconds the agent waits for the page's answer to a command
+ASK_WAIT = 60.0                     # seconds the page asks the user whether the agent may read a file
 PAGES = {"data": "index.html", "map": "map.html", "predict": "predict.html", "own": "own.html", "al": "al.html"}
 PAGE_NAMES = {"data": "Data", "map": "Map", "predict": "Predict", "own": "Your data", "al": "Active learning"}
 ASK_USER = ("Only the user can change the level, in the header of any page of the workbench (the control "
@@ -95,7 +104,8 @@ def set_level(value: str) -> str:
 
 
 def is_agent(request: Request) -> bool:
-    return bool((request.headers.get(HEADER) or "").strip())
+    """A request of the agent: it carries the header X-ExCorr-Agent, with any value (also an empty one)."""
+    return HEADER in request.headers
 
 
 def refusal(what: str, needs: str, current: str) -> dict:
@@ -109,7 +119,6 @@ def refusal(what: str, needs: str, current: str) -> dict:
 class Rule:
     level: str                       # a level of LEVELS, ANY or NEVER
     what: str                        # in words, for the activity list and the refusal
-    mark: str = ""                   # what to mark in the data the request creates (see mark())
 
 
 R = Rule
@@ -147,7 +156,7 @@ ROUTES: dict[tuple[str, str], Rule] = {
     ("GET", "/api/own/state"): R("look", "read the state of your samples"),
     ("POST", "/api/own/read"): R(NEVER, "read a table chosen in a file dialog"),
     ("POST", "/api/own/check"): R("edit", "check samples before adding them"),
-    ("POST", "/api/own/add"): R("edit", "add samples to your data", "own_batch"),
+    ("POST", "/api/own/add"): R("edit", "add samples to your data"),
     ("GET", "/api/own/batches"): R("look", "list the imports of your samples"),
     ("GET", "/api/own/rows"): R("look", "read rows of your samples"),
     ("DELETE", "/api/own/batches/{batch_id}"): R("edit", "remove an import of your samples"),
@@ -158,7 +167,7 @@ ROUTES: dict[tuple[str, str], Rule] = {
     ("DELETE", "/api/own/outbox/{name}"): R(NEVER, "delete a file for the mail to the authors"),
     # campaigns (routes_campaigns)
     ("GET", "/api/campaigns"): R("look", "list the campaigns"),
-    ("POST", "/api/campaigns"): R("edit", "create a campaign", "campaign_new"),
+    ("POST", "/api/campaigns"): R("edit", "create a campaign"),
     ("GET", "/api/campaigns/checks"): R("look", "list the uncertainty checks"),
     ("POST", "/api/campaigns/checks/estimate"): R("look", "estimate an uncertainty check"),
     ("POST", "/api/campaigns/checks"): R("run", "start an uncertainty check"),
@@ -166,22 +175,22 @@ ROUTES: dict[tuple[str, str], Rule] = {
     ("GET", "/api/campaigns/jobs/{job_id}"): R("look", "read a job"),
     ("POST", "/api/campaigns/jobs/{job_id}/cancel"): R("run", "cancel a job"),
     ("GET", "/api/campaigns/{cid}"): R("look", "read a campaign"),
-    ("POST", "/api/campaigns/{cid}"): R("edit", "change a campaign", "campaign"),
+    ("POST", "/api/campaigns/{cid}"): R("edit", "change a campaign"),
     ("POST", "/api/campaigns/{cid}/delete"): R("edit", "move a campaign to the trash"),
-    ("POST", "/api/campaigns/{cid}/restore"): R("edit", "restore a campaign", "campaign"),
+    ("POST", "/api/campaigns/{cid}/restore"): R("edit", "restore a campaign"),
     ("POST", "/api/campaigns/{cid}/target/read"): R("look", "read how the target conditions are read"),
     ("POST", "/api/campaigns/{cid}/table"): R(NEVER, "read a table chosen in a file dialog"),
-    ("POST", "/api/campaigns/{cid}/pool"): R("edit", "set the pool of a campaign", "campaign"),
+    ("POST", "/api/campaigns/{cid}/pool"): R("edit", "set the pool of a campaign"),
     ("GET", "/api/campaigns/{cid}/pool"): R("look", "read the pool of a campaign"),
-    ("POST", "/api/campaigns/{cid}/measured"): R("edit", "mark the measured candidates of a pool", "campaign"),
-    ("POST", "/api/campaigns/{cid}/rank"): R("run", "propose a batch (rank the pool)", "campaign"),
-    ("POST", "/api/campaigns/{cid}/results"): R("edit", "enter a result", "campaign"),
-    ("POST", "/api/campaigns/{cid}/results/table"): R("edit", "enter results from a table", "campaign"),
-    ("POST", "/api/campaigns/{cid}/results/{rid}"): R("edit", "correct a result", "campaign"),
-    ("DELETE", "/api/campaigns/{cid}/results/{rid}"): R("edit", "remove a result", "campaign"),
-    ("POST", "/api/campaigns/{cid}/proposals/{pid}/not-measured"): R("edit", "mark a proposal", "campaign"),
+    ("POST", "/api/campaigns/{cid}/measured"): R("edit", "mark the measured candidates of a pool"),
+    ("POST", "/api/campaigns/{cid}/rank"): R("run", "propose a batch (rank the pool)"),
+    ("POST", "/api/campaigns/{cid}/results"): R("edit", "enter a result"),
+    ("POST", "/api/campaigns/{cid}/results/table"): R("edit", "enter results from a table"),
+    ("POST", "/api/campaigns/{cid}/results/{rid}"): R("edit", "correct a result"),
+    ("DELETE", "/api/campaigns/{cid}/results/{rid}"): R("edit", "remove a result"),
+    ("POST", "/api/campaigns/{cid}/proposals/{pid}/not-measured"): R("edit", "mark a proposal"),
     ("POST", "/api/campaigns/{cid}/transfer/check"): R("look", "check the transfer of results to your data"),
-    ("POST", "/api/campaigns/{cid}/transfer"): R("edit", "add the measured results to your data", "transfer"),
+    ("POST", "/api/campaigns/{cid}/transfer"): R("edit", "add the measured results to your data"),
     ("POST", "/api/campaigns/{cid}/export"): R(NEVER, "write results to a file"),
     ("GET", "/api/campaigns/{cid}/map"): R("look", "read the map of a campaign"),
     # the agent itself (routes_agent)
@@ -220,7 +229,7 @@ def guard(request: Request) -> None:
         raise HTTPException(403, {"refused": True, "what": what, "needs": NEVER, "level": level(),
                                   "message": f"Refused: {what} is not open to agents at any level; nothing was "
                                              "changed. The user does this in the page, if wanted."})
-    info.update(what=rule.what, needs=rule.level, mark=rule.mark)
+    info.update(what=rule.what, needs=rule.level)
     if rule.level == ANY:
         return
     now = level()
@@ -282,9 +291,18 @@ class Sessions:
     def poll(self, sid: str | None, page: str, title: str = "", state=None, words: str = "", focused: bool = False,
              visible: bool = True, used: float | None = None) -> tuple[str, list[dict]]:
         """Register or refresh a page's session; returns (sid, commands to apply)."""
-        text = json.dumps(state if state is not None else {}, ensure_ascii=False, default=str)
+        try:                                            # what a page sends is checked: a bad value never breaks
+            text = json.dumps(state if state is not None else {}, ensure_ascii=False, default=str, allow_nan=False)
+        except (ValueError, TypeError):
+            state, text = {"note": "the page sent a state that is no JSON"}, ""
         if len(text) > STATE_MAX:
             state = {"note": f"the state of the page has {len(text):,} characters; at most {STATE_MAX:,} are kept"}
+        try:
+            used = float(used) / 1000.0 if used else 0.0     # the page sends milliseconds
+        except (TypeError, ValueError):
+            used = 0.0
+        now = time.time()
+        used = min(max(used, 0.0), now) if math.isfinite(used) else 0.0
         with self._lock:
             self._expire()
             if not sid or not isinstance(sid, str) or len(sid) > 64:
@@ -293,13 +311,9 @@ class Sessions:
             if s is None:
                 s = self._s[sid] = {"sid": sid, "queue": [], "opened": time.time(), "used": 0.0}
             s.update(page=page if page in PAGES else "", title=str(title or "")[:200], state=state,
-                     words=str(words or "")[:2000], focused=bool(focused), visible=bool(visible),
-                     polled=time.monotonic(), seen=time.time())
-            if used:
-                try:
-                    s["used"] = max(s["used"], float(used) / 1000.0)     # the page sends milliseconds
-                except (TypeError, ValueError):
-                    pass
+                     words=str(words or "")[:WORDS_MAX], focused=focused is True, visible=visible is not False,
+                     polled=time.monotonic(), seen=now)
+            s["used"] = max(s["used"], used)
             cmds, s["queue"] = s["queue"], []
         return sid, cmds
 
@@ -358,7 +372,12 @@ class Sessions:
             rec = self._pending.get(cid)
             s = self._s.get(rec["sid"]) if rec else None
             if s is not None and result.get("state") is not None:
-                s.update(state=result["state"], words=str(result.get("words") or s["words"])[:2000])
+                try:
+                    ok = len(json.dumps(result["state"], allow_nan=False, default=str)) <= STATE_MAX
+                except (ValueError, TypeError):
+                    ok = False
+                s.update(state=result["state"] if ok else {"note": "the page answered a state that is not kept"},
+                         words=str(result.get("words") or s["words"])[:WORDS_MAX])
                 if result.get("page") in PAGES:
                     s["page"] = result["page"]
             return self._answer(cid, result)
@@ -405,47 +424,9 @@ def _text_of(data, status: int, info: dict) -> tuple[str, str]:
     return "done", did
 
 
-def mark(kind: str, info: dict, data, tool: str) -> None:
-    """Mark in the data what the agent created or changed (see the module docstring). Failures are logged only: the
-    change itself is done."""
-    from . import campaigns, own
-    params = info.get("params") or {}
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
-    try:
-        if kind in ("own_batch", "transfer"):
-            bid = ((data or {}).get("batch") or {}).get("id")
-            if bid:
-                with own._LOCK:
-                    entries = own._read_batches()
-                    for e in entries:
-                        if e.get("id") == bid:
-                            e["by"] = "agent"
-                    own._write_batches(entries)
-        cid = (data or {}).get("id") if kind == "campaign_new" else params.get("cid")
-        if kind in ("campaign", "campaign_new", "transfer") and cid:
-            rid = ((data or {}).get("result") or {}).get("id") if isinstance((data or {}).get("result"), dict) else None
-            what = info.get("did") or info.get("what") or ""
-
-            def fn(c):
-                entries = c.setdefault("log", [])
-                entries.append({"at": now, "by": "agent", "tool": tool, "what": what})
-                del entries[:-500]
-                if rid:
-                    for r in c.get("results", []):
-                        if r.get("id") == rid:
-                            r["by"] = "agent"
-                if kind == "campaign_new":
-                    c["created_by"] = "agent"
-            campaigns._update(cid, fn)
-    except Exception:                                   # noqa: BLE001 - the mark is extra; the change stands
-        log.exception("could not mark the agent's change (%s)", kind)
-
-
 def install(app) -> None:
     """The activity middleware and the hub (server.create_app calls it before its own guard middleware, so that the
     guard of the host and of X-ExCorr runs first)."""
-    import anyio
-
     app.state.agent = Hub()
 
     @app.middleware("http")
@@ -463,8 +444,6 @@ def install(app) -> None:
             data = json.loads(body) if body and "json" in (response.headers.get("content-type") or "") else None
         except ValueError:
             data = None
-        if 200 <= status < 300 and info.get("mark"):
-            await anyio.to_thread.run_sync(mark, info["mark"], info, data, tool)
         if info.get("what") or request.url.path.startswith("/api/"):
             outcome, text = _text_of(data, status, info)
             app.state.agent.activity.add(tool, f"{request.method} {request.url.path}", outcome, status, text,

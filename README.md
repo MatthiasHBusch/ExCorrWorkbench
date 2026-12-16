@@ -67,8 +67,10 @@ use it through MCP.
   app, set only by the user in the header of every page ("Agent: steer"): off, look, steer, edit, run (default
   steer). The server refuses an agent request above the level (every route has its level in `agent.ROUTES`; mail,
   file dialogs, exports and the level itself never), the page checks each command again, and every agent call is
-  listed in the page (activity list). Samples and campaigns the agent changes are marked `by: "agent"`. This is a
-  rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
+  listed in the page (activity list). What a page does because of an agent command (or after the agent opened it,
+  until the user's own input) is sent as the agent's. Who changed samples and campaigns is written with the change
+  (`by`, a campaign's history, the corrections of a result). A file the agent names is read only when the user
+  allows it in the page (or chose it in a file dialog). This is a rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
   the local API directly acts as the user. Details in `docs/agent.md`.
 - Documentation for chemists and the agent in `src/excorr_workbench/docs/` (overview, data, limits, workflows,
   agent); setting up Claude Desktop is in `docs/agent.md`.

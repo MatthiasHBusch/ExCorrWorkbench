@@ -724,7 +724,8 @@
       '<th class="num">samples</th><th></th></tr></thead><tbody>' + batchList.map(function (b) {
         var skipped = b.skipped ? " (" + [b.skipped.duplicates ? b.skipped.duplicates + " duplicates skipped" : "",
           b.skipped.refused ? b.skipped.refused + " rows not usable" : ""].filter(Boolean).join(", ") + ")" : "";
-        return "<tr><td>" + esc(b.label) + "</td><td>" + esc(b.file || "") + (b.sheet ? " (" + esc(b.sheet) + ")" : "") +
+        return "<tr><td>" + esc(b.label) + (b.by === "agent" || b.by_agent ? ' <span class="badge-agent" title="' +   // agent (stage 4)
+          esc(b.note || "added by an agent") + '">agent</span>' : "") + "</td><td>" + esc(b.file || "") + (b.sheet ? " (" + esc(b.sheet) + ")" : "") +
           "</td><td class=\"nowrap\">" + esc(String(b.added_at || "").replace("T", " ").slice(0, 16)) + "</td>" +
           '<td class="num" title="' + esc("rows in the file: " + (b.rows_in_file != null ? b.rows_in_file : "?") + skipped) +
           '">' + esc(b.stored) + "</td><td class=\"nowrap\">" +

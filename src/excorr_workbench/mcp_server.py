@@ -26,6 +26,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Annotated, Any
 
@@ -265,11 +266,17 @@ def _mtime(p: pathlib.Path):
 
 
 def probe_web(url: str, timeout: float = 0.5) -> dict:
-    """Does the web app answer? Asks /api/meta directly (no proxy: an institute proxy must not see local requests)."""
+    """Does the web app answer? Asks /api/meta directly (no proxy: an institute proxy must not see local requests),
+    as every request of this process, with the agent header: an app that refuses it (the user switched the agent off)
+    answers, and only that is said."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url + "/api/meta", headers=agent_tools.headers("get_workspace_state"))
     try:
-        with opener.open(url + "/api/meta", timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             meta = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        e.close()
+        return {"running": True, "url": url + "/", "note": "the app answers, but does not show its state to agents"}
     except Exception:
         return {"running": False, "url": url + "/",
                 "how_to_start": "run the command excorr-workbench (it opens the browser); it takes the next free "
@@ -664,13 +671,33 @@ class Tools:
         return out
 
     # ------------------------------------------------------------------ state and docs
+    def _web_state(self) -> tuple[dict, dict | None]:
+        """(the web app's state, the agent level) through the agent's way to the app (every request with the agent
+        header); at level off only that the app runs and that the user switched the agent off."""
+        url = self.wb.app_url()
+        level = self.app.level()
+        if level is None:                             # not running, or an app without the agent's routes
+            return probe_web(url), None
+        web = {"running": True, "url": url + "/"}
+        if level["level"] == "off":
+            web["note"] = "the user switched the agent off: nothing more of the running app is shown to agents"
+            return web, level
+        meta = self.app.meta()
+        if meta:
+            data = meta.get("data") or {}
+            web.update(version=meta.get("version"), data_sha256=(data.get("sha256") or "")[:12] or None,
+                       data_error=meta.get("data_error"))
+        return web, level
+
     def get_workspace_state(self) -> dict:
-        web = probe_web(self.wb.app_url())
+        web, level = self._web_state()
         data = self.wb.data_state()
-        if web["running"] and data.get("loaded"):
+        if web["running"] and data.get("loaded") and "data_sha256" in web:
             web["same_data"] = web.get("data_sha256") == data["sha256"]
         running = web["running"]
-        level = self.app.level() if running else None
+        now = (level or {}).get("level")
+        allowed = [n for n, lv in agent_tools.LEVEL_OF.items()
+                   if lv != "any" and now and agent_tools.rank(now) >= agent_tools.rank(lv)]
         return {
             "app": "ExCorr Workbench", "version": __version__,
             "offers": "in the web app: data view, chemical space map, predictions, your own samples, active-learning "
@@ -691,8 +718,7 @@ class Tools:
                           "this version without the web app); start it to use the campaign_* tools"),
             "agent_level": (level or {}).get("level"),
             "tools_now": ["dataset_overview", "search_compounds", "get_compound", "query_measurements",
-                          "compare_in_cells", "get_workspace_state", "list_docs", "read_docs", "guide"]
-                         + ([n for n in agent_tools.LEVEL_OF if n != "guide"] if running else []),
+                          "compare_in_cells", "get_workspace_state", "list_docs", "read_docs", "guide"] + allowed,
             "settings_folder": str(config.config_dir()), "cache_folder": str(config.cache_dir()),
         }
 

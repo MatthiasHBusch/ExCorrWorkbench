@@ -94,7 +94,8 @@
 
   /* ---- agent (stage 4): what this page shows, and the rows an agent fills in (agent.js); nothing is predicted ----
      state: {rows: [{name, smiles, material, medium, conc, conc_unit, temperature_C, duration_h, pH, method}],
-     models: [names]} */
+     the models shown in words only: the model selection is the user's (an agent never sets it, and nothing the agent
+     sets is stored but the rows) */
   function agentJoin() {
     if (!EXR.agent) return;
     var KEYS = FIELDS.map(function (f) { return f[0]; });
@@ -105,13 +106,14 @@
           var o = {};
           KEYS.forEach(function (k) { if (r[k] != null && r[k] !== "") o[k] = r[k]; });
           return o;
-        }), models: chosen },
+        }) },
           words: "Predict: " + rows.length + " rows (" + filled + " with a SMILES); models " + (chosen || []).join(", ") +
             (ready() ? " (ready)" : " (not ready yet)") +
             (result ? "; results shown for " + (result.records || []).length + " rows" : "; no results shown") };
       },
       apply: function (s) {
         var done = [], refused = EXR.agent.unknown(s, ["rows", "models"]);
+        if (s.models) refused.push("models: the user chooses the models");
         if (s.rows && s.rows.length) {
           rows = s.rows.slice(0, 500).map(function (r) {
             var o = {};
@@ -121,7 +123,6 @@
           checks = []; result = null; open = {};
           done.push("rows");
         }
-        if (s.models && s.models.length) { chosen = s.models.map(String); done.push("models"); }
         save();
         renderTable();
         renderResults();

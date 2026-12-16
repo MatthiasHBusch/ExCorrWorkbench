@@ -7,7 +7,12 @@
      apply(s)     -> shows the state s; returns {applied: [...], refused: [...]} or a Promise of it
      refresh()    -> optional: load again what the agent may have changed (its samples, campaigns)
    Every command is checked here again against the level this page shows. Nothing of the agent is ever put into the
-   page as HTML: notes and texts are plain text (textContent or EXR.esc). */
+   page as HTML: notes and texts are plain text (textContent or EXR.esc).
+   What the page does BECAUSE of an agent command is done as the agent: while it handles a command (and a little
+   after, for the requests its answers cause) and after a navigation the agent caused, until the user's first own
+   pointer or key input, every request of the page to /api/ carries the agent header, so the server's level decides
+   (e.g. Predict, opened by an agent at level steer, does not start preparing its models: that needs run). A request
+   the server refuses then is shown in the agent's line, not as an error of the page. */
 "use strict";
 (function () {
   var esc = EXR.esc;
@@ -16,7 +21,38 @@
   var PAGE = { "index.html": "data", "map.html": "map", "predict.html": "predict", "own.html": "own", "al.html": "al" }[FILE] || "";
   var SID_KEY = "exr.agent.sid", PENDING_KEY = "exr.agent.pending", BACK_KEY = "exr.agent.back", SEEN_KEY = "exr.agent.seen";
   var A = { level: null, levels: [], hooks: null, queue: [], busy: false, edits: null, used: 0, open: false,
-    seq: 0, lastAt: null, entries: [] };
+    seq: 0, lastAt: null, entries: [], arrived: false, until: 0, delay: 1000 };
+  var NOTES_MAX = 5;
+
+  /* ---------------------------------------------------------------- requests on the agent's behalf */
+  function asAgent() { return A.arrived || Date.now() < A.until; }
+  function onBehalf(ms) { A.until = Math.max(A.until, Date.now() + ms); }
+  function userActs(e) {                               // the user's own input ends acting on the agent's behalf
+    if (!e.isTrusted) return;
+    A.arrived = false;
+    A.until = 0;
+    A.used = Date.now();
+  }
+  var realFetch = window.fetch.bind(window);
+  window.fetch = function (url, opt) {
+    var u = typeof url === "string" ? url : (url && url.url) || "";
+    if (!asAgent() || !/^\/api\//.test(u) || /^\/api\/agent\//.test(u)) return realFetch(url, opt);
+    var h = {}, given = (opt && opt.headers) || {};
+    if (typeof given.forEach === "function" && !Array.isArray(given)) given.forEach(function (v, k) { h[k] = v; });
+    else Object.keys(given).forEach(function (k) { h[k] = given[k]; });
+    h["X-ExCorr-Agent"] = "1";
+    h["X-ExCorr-Agent-Tool"] = "the page, for the agent";
+    return realFetch(url, Object.assign({}, opt || {}, { headers: h })).then(function (r) {
+      if (r.status !== 403) return r;
+      return r.clone().json().then(function (j) {
+        var d = j && j.detail;
+        if (!d || !d.refused) return r;
+        showChange("asked the page for something it may not do: not started: " + (d.what || "a request") +
+          (d.needs && d.needs !== "never" ? " needs the level " + d.needs : " is not open to agents"), null);
+        return new Promise(function () { /* not done: the page waits for the user */ });
+      }, function () { return r; });
+    });
+  };
 
   function rank(l) { return LEVELS.indexOf(l); }
   function ss(k, v) {
@@ -128,9 +164,22 @@
       a.id = "agent-area";
       a.className = "agentarea";
       a.setAttribute("aria-live", "polite");
+      var all = document.createElement("button");
+      all.type = "button";
+      all.className = "agentall";
+      all.textContent = "dismiss all";
+      all.onclick = function () {
+        Array.prototype.forEach.call(a.querySelectorAll(".agentnote, .agentline"), function (d) { d.parentNode.removeChild(d); });
+        tidy();
+      };
+      a.appendChild(all);
       document.body.appendChild(a);
     }
     return a;
+  }
+  function tidy() {
+    var a = document.getElementById("agent-area");
+    if (a) a.querySelector(".agentall").hidden = a.querySelectorAll(".agentnote, .agentline, .agentask").length < 2;
   }
   function box(cls, label, text, link, onLink) {
     var d = document.createElement("div");
@@ -154,12 +203,55 @@
     x.className = "agentx";
     x.setAttribute("aria-label", "dismiss");
     x.textContent = "×";
-    x.onclick = function () { if (d.parentNode) d.parentNode.removeChild(d); };
+    x.onclick = function () { if (d.parentNode) d.parentNode.removeChild(d); tidy(); };
     d.appendChild(x);
     area().appendChild(d);
+    tidy();
     return d;
   }
-  function showNote(text) { box("agentnote", "The agent:", text); }
+  function showNote(text) {                            // at most NOTES_MAX; the oldest goes; returns how many went
+    var notes = area().querySelectorAll(".agentnote"), gone = 0;
+    for (var i = 0; i <= notes.length - NOTES_MAX; i++) { notes[i].parentNode.removeChild(notes[i]); gone++; }
+    box("agentnote", "The agent:", text);
+    return gone;
+  }
+  /* the agent asks to read a file: only the user's own click on this page's button answers (event.isTrusted) */
+  function showAsk(c) {
+    var d = document.createElement("div"), done = false;
+    d.className = "agentask";
+    var head = document.createElement("b");
+    head.textContent = "The agent wants to read this file once:";
+    var path = document.createElement("div");
+    path.className = "mono agentpath";
+    path.textContent = String(c.path || "");
+    d.appendChild(head);
+    d.appendChild(path);
+    function finish(allowed, message) {
+      if (done) return;
+      done = true;
+      if (d.parentNode) d.parentNode.removeChild(d);
+      tidy();
+      answer(c, true, message, allowed ? ["allowed once"] : [], allowed ? [] : ["refused"], { allowed: allowed });
+    }
+    [["Allow once", true], ["Refuse", false]].forEach(function (b) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = b[0];
+      btn.onclick = function (e) {
+        if (!e || !e.isTrusted) return;                // a script's click is no answer of the user
+        finish(b[1], b[1] ? "The user allowed reading the file once." : "The user refused.");
+      };
+      d.appendChild(btn);
+    });
+    area().appendChild(d);
+    tidy();
+    setTimeout(function () {
+      if (done) return;
+      done = true;
+      if (d.parentNode) d.parentNode.removeChild(d);
+      tidy();
+    }, Math.max(1, (c.expires || 60) - 1) * 1000);
+  }
   function showChange(say, undo) {
     var old = document.querySelectorAll("#agent-area .agentline");
     Array.prototype.forEach.call(old, function (o) { o.parentNode.removeChild(o); });   // one line: the last change
@@ -184,17 +276,22 @@
       if (r.activity) { A.seq = r.activity.seq; A.lastAt = r.activity.last_at; }
       if (redraw) { if (A.open) loadActivity(); else render(); }
       if (A.edits !== null && r.edits !== A.edits && A.hooks && A.hooks.refresh) {
+        onBehalf(5000);                                // loading again what the agent changed: on its behalf
         try { A.hooks.refresh(); } catch (e) { /* the page loads again when the user acts */ }
       }
       A.edits = r.edits;
       (r.commands || []).forEach(function (c) { A.queue.push(c); });
       flush();
-    }).catch(function () { /* the server may be stopped: ask again */ }).then(function () { setTimeout(poll, 1000); });
+      A.delay = 1000;
+    }).catch(function () {                             // the server may be stopped: ask less often, up to 30 s
+      A.delay = Math.min(30000, A.delay < 2000 ? 2000 : A.delay * 2);
+    }).then(function () { setTimeout(poll, document.hidden ? Math.max(A.delay, 5000) : A.delay); });
   }
-  function answer(c, done, message, applied, refused) {
+  function answer(c, done, message, applied, refused, extra) {
     var st = current();
-    return EXR.api("agent/sessions/result", { cid: c.cid, done: !!done, message: message || "", applied: applied || [],
-      refused: refused || [], page: PAGE, state: st.state, words: st.words }).catch(function () { /* the agent hears nothing */ });
+    return EXR.api("agent/sessions/result", Object.assign({ cid: c.cid, done: !!done, message: message || "",
+      applied: applied || [], refused: refused || [], page: PAGE, state: st.state, words: st.words }, extra || {}))
+      .catch(function () { /* the agent hears nothing */ });
   }
 
   /* ---------------------------------------------------------------- commands */
@@ -211,7 +308,8 @@
     }
     A.queue.shift();
     A.busy = true;
-    function fin() { A.busy = false; flush(); }
+    onBehalf(10000);                                   // the page's requests for this command: as the agent
+    function fin() { A.busy = false; onBehalf(2000); flush(); }
     run(c).then(fin, function (e) { answer(c, false, "The page could not apply it: " + e.message).then(fin); });
   }
   function run(c) {
@@ -225,8 +323,13 @@
       });
     }
     if (c.kind === "note") {
-      showNote(c.text);
-      return answer(c, true, "The note is shown.", ["note"]);
+      var gone = showNote(c.text);
+      return answer(c, true, "The note is shown." + (gone ? " " + gone + " earlier note" + (gone === 1 ? " was" : "s were") +
+        " removed (at most " + NOTES_MAX + " are shown)." : ""), ["note"]);
+    }
+    if (c.kind === "ask") {
+      showAsk(c);                                      // answered by the user's click, or not at all
+      return Promise.resolve();
     }
     if (c.kind === "open" && c.page !== PAGE) {
       var before = current();
@@ -273,11 +376,12 @@
   var pending = ss(PENDING_KEY);
   if (pending) {
     ss(PENDING_KEY, null);
+    A.arrived = true;                                  // this page was opened by the agent: its requests are the agent's
     A.queue.push({ kind: "arrived", cid: pending.cid, state: pending.state, needs: pending.needs, say: pending.say,
       back: pending.back });
   }
-  ["mousedown", "keydown"].forEach(function (ev) {
-    document.addEventListener(ev, function () { A.used = Date.now(); }, true);
+  ["pointerdown", "mousedown", "keydown"].forEach(function (ev) {
+    document.addEventListener(ev, userActs, true);
   });
   EXR.api("agent/level").then(function (l) {
     A.levels = l.levels || [];

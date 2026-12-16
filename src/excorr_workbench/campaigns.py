@@ -310,6 +310,8 @@ def _problem(obj, cid: str) -> str:
                    ("results", list)):
         if k in obj and not isinstance(obj[k], typ):
             return f"{k} is not {'an object' if typ is dict else 'a list'}"
+    if "log" in obj and not (isinstance(obj["log"], list) and all(isinstance(e, dict) for e in obj["log"])):
+        return "the history (log) is not a list of records"
     if any(not isinstance(v, str) for v in obj.get("target", {}).values()) or \
             set(obj.get("target", {})) - set(TARGET_FIELDS):
         return "the target conditions are not texts of the known fields"
@@ -414,6 +416,26 @@ def _update(cid: str, fn) -> dict:
         c = _read(cid)
         fn(c)
         return _write(c, cid)
+
+
+LOG_MAX = 500                  # entries of a campaign's history kept (the newest)
+
+
+def _who(by) -> str:
+    """Who made a change: "agent" when an agent asked for it through the app (the routes pass by="agent" for a
+    request with the agent header), else "user"."""
+    return "agent" if by == "agent" else "user"
+
+
+def _log(c: dict, by, what: str) -> None:
+    """An entry of the campaign's history (`log`), written in the same write as the change it describes."""
+    entries = c.setdefault("log", [])
+    entries.append({"at": _now(), "by": _who(by), "what": _text(what, 400)})
+    del entries[:-LOG_MAX]
+
+
+def _v(r: dict) -> str:
+    return f"{r.get('value_given') or r.get('IE')} {'%' if r.get('entered_as', 'IE') == 'IE' else 'IP'}".strip()
 
 
 def _pool_path(cid) -> pathlib.Path:
@@ -558,14 +580,16 @@ def read_target(c: dict, d: pd.DataFrame | None = None) -> dict:
 
 
 # =============================================================================================== create, list, delete
-def create(name: str, goal: str = "inhibitor", target=None, settings=None) -> dict:
+def create(name: str, goal: str = "inhibitor", target=None, settings=None, by: str | None = None) -> dict:
     name = _text(name, NAME_MAX)
     if not name:
         raise CampaignError("Give the campaign a name.")
     if goal not in GOALS:
         raise CampaignError(f"The goal must be one of {', '.join(GOALS)}.")
     c = _normalise({"format": FORMAT, "id": _new_id(), "name": name, "goal": goal, "created_at": _now(),
-                    "target": check_target(target), "settings": check_settings(settings)})
+                    "target": check_target(target), "settings": check_settings(settings),
+                    "created_by": _who(by)})
+    _log(c, by, f"created the campaign {name}")
     with _LOCK:
         folder(c["id"]).mkdir(parents=True, exist_ok=False)
         _write(c)
@@ -637,7 +661,8 @@ def get(cid: str) -> dict:
     return view(_read(cid))
 
 
-def update(cid: str, name=None, goal=None, target=None, settings=None, data: Data | None = None) -> dict:
+def update(cid: str, name=None, goal=None, target=None, settings=None, data: Data | None = None,
+           by: str | None = None) -> dict:
     """Change name, goal, target conditions or settings (None: keep). A change of the target conditions marks the
     measured-already flags of the pool again (with data; else at the next ranking). While a ranking of the campaign
     runs, the goal, the target conditions and the settings the ranking reads are refused (Busy)."""
@@ -662,6 +687,10 @@ def update(cid: str, name=None, goal=None, target=None, settings=None, data: Dat
                 changed_target.append(True)
         if settings is not None:
             c["settings"] = check_settings(settings, c["settings"])
+        parts = [k for k, v in (("name", name), ("goal", goal), ("target conditions", target),
+                                ("settings " + ", ".join(sorted(settings or {})), settings)) if v is not None]
+        if parts:
+            _log(c, by, "changed " + "; ".join(parts))
     c = _update(cid, fn)
     if changed_target and data is not None and c["pool"].get("size"):
         refresh_measured(cid, data)
@@ -835,7 +864,8 @@ def pool_from_table(table, mapping: dict) -> tuple[pd.DataFrame, dict]:
     return df, {"source": "table", "filters": None, "file": table.file, "sheet": table.sheet, "left_out": left}
 
 
-def set_pool(cid: str, data: Data, source: str, filters: dict | None = None, table=None, mapping=None) -> dict:
+def set_pool(cid: str, data: Data, source: str, filters: dict | None = None, table=None, mapping=None,
+             by: str | None = None) -> dict:
     """Build the pool from one of three sources (table, excorr, subset), mark which candidates are measured already
     under the target conditions, and store it (replacing the pool before; the history keeps its structures). Refused
     while a ranking of the campaign runs (Busy)."""
@@ -862,6 +892,7 @@ def set_pool(cid: str, data: Data, source: str, filters: dict | None = None, tab
     def fn(c):
         c["pool"] = {**info, "built_at": _now(), "size": int(len(df)), "left_out": left[:LEFT_OUT_LIST],
                      "left_out_count": len(left), "measured_from": _now()}
+        _log(c, by, f"set the pool: {len(df):,} structures ({source})")
     c = _update(cid, fn)
     n_meas = int(df["measured_IP"].notna().sum())
     return {"campaign": view(c), "message": f"The pool holds {len(df):,} structure{'s' if len(df) != 1 else ''}"
@@ -1072,7 +1103,7 @@ def _find_result(c, rid):
 
 
 def add_result(cid: str, value, scale_: str = "IE", proposal: str | None = None, smiles: str | None = None,
-               name: str | None = None, cas: str | None = None) -> dict:
+               name: str | None = None, cas: str | None = None, by: str | None = None) -> dict:
     """Enter the measured value of a proposal (proposal id) or of any structure (smiles: from the pool or new; an
     open proposal of the same structure is taken as measured). Saved at once."""
     ie, ip = _value(value, scale_)
@@ -1104,16 +1135,18 @@ def add_result(cid: str, value, scale_: str = "IE", proposal: str | None = None,
              "strategy": p.get("strategy") if p else None, "score": p.get("score") if p else None,
              "predicted_IP": p.get("predicted_IP") if p else None, "predicted_sd": p.get("predicted_sd") if p else None,
              "IE": ie, "IP": ip, "entered_as": scale_, "value_given": _text(value, 40), "measured_at": _now(),
-             "changed_at": None, "transferred": None}
+             "changed_at": None, "transferred": None, "by": _who(by)}
         if p is not None:
             p.update(state="measured", placeholder=False, result=rid)
         c["results"].append(r)
+        _log(c, by, f"entered result {rid}: {_v(r)} for {nm or smi}" + (f" (proposal {p['id']})" if p else ""))
         out["result"] = r
     c = _update(cid, fn)
     return {"result": out["result"], "campaign": view(c), "message": "Result saved."}
 
 
-def edit_result(cid: str, rid: str, value, scale_: str = "IE") -> dict:
+def edit_result(cid: str, rid: str, value, scale_: str = "IE", by: str | None = None) -> dict:
+    """Correct a result; the value before, who changed it and when stay in the result's `history`."""
     ie, ip = _value(value, scale_)
     note = {}
 
@@ -1122,12 +1155,17 @@ def edit_result(cid: str, rid: str, value, scale_: str = "IE") -> dict:
         if r.get("transferred") and r["transferred"].get("own_id"):
             note["t"] = (" It was added to your data before; the copy there keeps the old value (remove that batch on "
                          "the page Your data and add the results again).")
-        r.update(IE=ie, IP=ip, entered_as=scale_, value_given=_text(value, 40), changed_at=_now())
+        old = {k: r.get(k) for k in ("IE", "IP", "entered_as", "value_given")}
+        old_text = _v(r)
+        r.update(IE=ie, IP=ip, entered_as=scale_, value_given=_text(value, 40), changed_at=_now(), changed_by=_who(by))
+        r.setdefault("history", []).append({"at": r["changed_at"], "by": _who(by), "old": old,
+                                            "new": {k: r.get(k) for k in ("IE", "IP", "entered_as", "value_given")}})
+        _log(c, by, f"corrected result {rid}: {old_text} to {_v(r)}")
     c = _update(cid, fn)
     return {"campaign": view(c), "message": "Result corrected." + note.get("t", "")}
 
 
-def remove_result(cid: str, rid: str) -> dict:
+def remove_result(cid: str, rid: str, by: str | None = None) -> dict:
     """Remove a result; its proposal (if any) is open again (a placeholder until measured or marked)."""
     def fn(c):
         r = _find_result(c, rid)
@@ -1136,11 +1174,12 @@ def remove_result(cid: str, rid: str) -> dict:
             for p in c["proposals"]:
                 if p["id"] == r["proposal"]:
                     p.update(state="open", placeholder=True, result=None)
+        _log(c, by, f"removed result {rid} ({_v(r)})")
     c = _update(cid, fn)
     return {"campaign": view(c), "message": "Result removed."}
 
 
-def mark_not_measured(cid: str, pid: str, undo: bool = False) -> dict:
+def mark_not_measured(cid: str, pid: str, undo: bool = False, by: str | None = None) -> dict:
     """A proposal that will not be measured leaves the placeholders (undo: open again). It is not proposed again
     while so marked."""
     def fn(c):
@@ -1149,13 +1188,15 @@ def mark_not_measured(cid: str, pid: str, undo: bool = False) -> dict:
             raise CampaignError(f"The proposal {pid} has a result; remove the result first.")
         if undo:
             p.update(state="open", placeholder=True)
+            p.pop("marked_by", None)
         else:
-            p.update(state="not_measured", placeholder=False)
+            p.update(state="not_measured", placeholder=False, marked_by=_who(by))
+        _log(c, by, f"{'opened' if undo else 'marked'} proposal {pid} {'again' if undo else 'as not measured'}")
     c = _update(cid, fn)
     return {"campaign": view(c), "message": "Marked as open again." if undo else "Marked as not measured."}
 
 
-def results_from_table(cid: str, table, mapping: dict, scale_: str = "IE") -> dict:
+def results_from_table(cid: str, table, mapping: dict, scale_: str = "IE", by: str | None = None) -> dict:
     """Results from a table (own.read_table): structure and value columns (mapping keys isomeric_SMILES, IE (the value
     column, read in the scale given), IUPAC, CAS). Each usable row is entered as add_result does; rows that cannot be
     used are listed."""
@@ -1177,7 +1218,7 @@ def results_from_table(cid: str, table, mapping: dict, scale_: str = "IE") -> di
         try:
             if x is None:
                 raise CampaignError("no value" if not v0.strip() else f"not a number: {v0!r}")
-            add_result(cid, x, scale_, smiles=s.strip(), name=n, cas=k)
+            add_result(cid, x, scale_, smiles=s.strip(), name=n, cas=k, by=by)
             added += 1
         except CampaignError as e:
             refused.append({"row": line, "reason": str(e)})
@@ -1270,7 +1311,7 @@ def transfer_check(cid: str, data: Data) -> dict:
     return clean({**res, "results": [r["id"] for r in rs]})
 
 
-def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True) -> dict:
+def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True, by: str | None = None) -> dict:
     """Copy the measured results (never placeholders, never open proposals) into the own-samples store as one import
     (label = campaign name, origin "campaign:<id>") through own.add with its duplicate check. The results added, and
     those that duplicate one of your samples, are marked (transferred.own_id) and from then on counted through your
@@ -1284,8 +1325,11 @@ def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True) -> di
     prep = own.Prepared(table, mapping, data.ds.df)
     with own._LOCK:
         dups = own._duplicates(prep, data.ds.df, own.samples())
+        # a value an agent entered keeps saying so in the store (the sample's messages, the import's record)
+        notes = {i + 1: "value entered by an agent" for i, r in enumerate(rs) if r.get("by") == "agent"}
         res = own.add(table, mapping, data.ds.df, skip_duplicates=skip_duplicates, label=c["name"],
-                      origin=f"campaign:{cid}", release_key=getattr(data.ds, "sha256", None))
+                      origin=f"campaign:{cid}", release_key=getattr(data.ds, "sha256", None), by=by,
+                      row_notes=notes)
     bid = (res.get("batch") or {}).get("id")
     added = set(res.get("added_rows") or [])
     marks = {}
@@ -1311,6 +1355,7 @@ def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True) -> di
         for r in c2["results"]:
             if r["id"] in marks:
                 r["transferred"] = marks[r["id"]]
+        _log(c2, by, f"added {res.get('added', 0)} results to your data" + (f" (import {bid})" if bid else ""))
     c = _update(cid, fn)
     return clean({**res, "marked": marks, "campaign": view(c)})
 
@@ -1644,7 +1689,7 @@ def expected_seconds(c: dict, n_pool: int | None = None) -> int:
     return int(round(t))
 
 
-def rank(cid: str, data: Data, progress=None) -> dict:
+def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
     """Rank the pool and propose a batch (a new round): see the module docstring. Stores the round, its proposals and
     the ranking of the pool when done; nothing is stored when it fails or is cancelled."""
     t0 = time.perf_counter()
@@ -1714,7 +1759,9 @@ def rank(cid: str, data: Data, progress=None) -> dict:
                              "model": s["model"], "batch_size": s["batch_size"], "goal": c2["goal"],
                              "training": tr.describe(), "placeholders_open": len(ph),
                              "placeholder_method": ranker.method, "pool_ranked": int(len(pool)),
-                             "eligible": int(ok.sum()), "seconds": secs, "target": dict(c2["target"])})
+                             "eligible": int(ok.sum()), "seconds": secs, "target": dict(c2["target"]),
+                             "by": _who(by)})
+        _log(c2, by, f"proposed round {r}: {len(props)} proposals")
         out["round"] = r
         out["proposals"] = props
     with _LOCK:
@@ -2219,7 +2266,7 @@ def cancel_job(jid: str) -> dict:
     return j.info()
 
 
-def start_rank(cid: str, data: Data) -> dict:
+def start_rank(cid: str, data: Data, by: str | None = None) -> dict:
     c = _read(cid)
     if not (c.get("pool") or {}).get("size"):
         raise CampaignError("The pool is empty: build it first.")
@@ -2227,7 +2274,7 @@ def start_rank(cid: str, data: Data) -> dict:
         raise CampaignError("Give the target conditions first.")
 
     def fn(progress):
-        r = rank(cid, data, progress)
+        r = rank(cid, data, progress, by=by)
         return {"round": r["round"], "message": r["message"], "seconds": r["seconds"]}
     return start_job("rank", fn, cid, expected_seconds(c))
 

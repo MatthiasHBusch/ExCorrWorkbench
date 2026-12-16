@@ -31,6 +31,11 @@ LEVEL_OF = {
 }
 
 
+def rank(level: str) -> int:
+    levels = ("off", "look", "steer", "edit", "run")
+    return levels.index(level) if level in levels else -1
+
+
 def headers(tool: str) -> dict:
     return {"Content-Type": "application/json", "X-ExCorr": "1", "X-ExCorr-Agent": "1",
             "X-ExCorr-Agent-Tool": tool}
@@ -59,6 +64,7 @@ class HttpApp:
                 status = r.status
         except urllib.error.HTTPError as e:
             raw, status = e.read(), e.code
+            e.close()
         except (urllib.error.URLError, OSError) as e:
             raise AppDown(url) from e
         try:
@@ -130,8 +136,10 @@ GUIDES = {
         "title": "Adding the user's own measurements",
         "steps": [
             "1. own_preview with rows (columns + rows) or the path of a table file the user named (.csv, .tsv, .txt, "
-            ".xlsx, .xlsm, .parquet) (level edit). It answers the columns and the proposed assignment to the columns "
-            "of ExCorr 2.0 (mapping: column of ExCorr 2.0 -> position of the column, from 0).",
+            ".xlsx, .xlsm, .parquet; a full local path) (level edit). For a file the page asks the user to allow it "
+            "once (tell the user to look at the page); without their click it is not read. It answers the columns "
+            "and the proposed assignment to the columns of ExCorr 2.0 (mapping: column of ExCorr 2.0 -> position "
+            "of the column, from 0).",
             "2. Show the user the assignment; correct it with them. A structure (isomeric_SMILES) and a value (IE) "
             "are required.",
             "3. own_check with the token and the mapping: what would be added, duplicates, rows that cannot be "
@@ -213,7 +221,8 @@ class AppTools:
     def own_preview(self, columns: list | None = None, rows: list | None = None, path: str | None = None,
                     sheet: str | None = None, header_row: int | None = None) -> dict:
         r = self.call("own_preview", "POST", "/api/agent/own/read",
-                      {"columns": columns, "rows": rows, "path": path, "sheet": sheet, "header_row": header_row})
+                      {"columns": columns, "rows": rows, "path": path, "sheet": sheet, "header_row": header_row},
+                      timeout=120)                    # the user may be asked to allow the file (up to a minute)
         assigned = {c["name"]: c["target"] for c in r["columns"] if c.get("target")}
         return {"done": True, "token": r["token"], "source": r["source"], "rows": r["rows"],
                 "columns": r["columns"], "mapping": r["mapping"], "preview": r["preview"][:10],
@@ -327,7 +336,7 @@ class AppTools:
         body = {"source": source, "filters": filters}
         if source == "table":
             t = self.call("campaign_pool", "POST", f"/api/agent/campaigns/{cid}/table",
-                          {"columns": columns, "rows": rows, "path": path})
+                          {"columns": columns, "rows": rows, "path": path}, timeout=120)
             body.update(token=t["token"], mapping=mapping if mapping is not None else t["mapping"])
         r = self.call("campaign_pool", "POST", f"/api/campaigns/{cid}/pool", body, timeout=600)
         return {"done": True, "message": r.get("message", ""), "campaign": self._campaign(r["campaign"])}
@@ -404,11 +413,19 @@ class AppTools:
             return {"done": False, "message": f"No guide {topic!r}; guides: {', '.join(GUIDES)}."}
         return {"done": True, "topic": topic, **g, "message": g["title"]}
 
+    def meta(self) -> dict | None:
+        """/api/meta of the app (level look) for get_workspace_state; None when refused or not answered."""
+        try:
+            r = self.call("get_workspace_state", "GET", "/api/meta", timeout=2)
+        except Exception:                               # noqa: BLE001 - the state says what it has
+            return None
+        return r if isinstance(r, dict) else None
+
     def level(self) -> dict | None:
         """The level for get_workspace_state (None when the app does not answer)."""
         try:
             r = self.call("get_workspace_state", "GET", "/api/agent/level", timeout=2)
-        except Stop:
+        except Exception:                               # noqa: BLE001 - not running, or an older app
             return None
         if not isinstance(r, dict) or r.get("level") not in ("off", "look", "steer", "edit", "run"):
             return None                                 # an app of an older version
@@ -426,6 +443,8 @@ def _answering(fn):
             return fn(*a, **kw)
         except Stop as e:
             return e.answer
+        except Exception as e:                          # noqa: BLE001 - a tool answers a sentence, never raises
+            return {"done": False, "message": f"The tool could not complete: {type(e).__name__}: {e}"[:2000]}
     return wrapped
 
 
@@ -448,11 +467,7 @@ def register(srv, tools: AppTools, ToolAnnotations, render) -> None:
         return deco
 
     def run(fn, *a, **kw) -> str:
-        try:
-            out = fn(*a, **kw)
-        except Stop as e:
-            out = e.answer
-        return render(out)
+        return render(fn(*a, **kw))            # the methods answer every refusal and failure as a dict
 
     Session = Annotated[str | None, Field(description="the session of a page from pages; empty: the page the user "
                                                       "worked in last")]
@@ -505,8 +520,9 @@ def register(srv, tools: AppTools, ToolAnnotations, render) -> None:
                     sheet: Annotated[str | None, Field(description="Excel: the sheet")] = None,
                     header_row: Annotated[int | None, Field(description="the row with the column names, from 1; "
                                                                         "empty: found")] = None) -> str:
-        """Level edit. Read the user's measurements for "Your data": rows given here, or a table file (read once;
-        the page's activity list shows its full path). Answers a token, the columns with the proposed assignment
+        """Level edit. Read the user's measurements for "Your data": rows given here, or a table file: a full local
+        path, read once and only when the user allows it (the page asks them, with the full path; tell them to look
+        at the page; it waits up to a minute) or chose that file in a file dialog of the workbench. Answers a token, the columns with the proposed assignment
         to the columns of ExCorr 2.0 (mapping: column of ExCorr 2.0 -> position from 0) and the first rows. Nothing
         is stored; own_check and own_add take the token."""
         return run(tools.own_preview, columns, rows, path, sheet, header_row)

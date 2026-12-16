@@ -51,7 +51,9 @@ def map_data(request: Request, ds: Dataset = Depends(dataset)) -> space.MapData:
             except DataError as e:
                 raise HTTPException(409, str(e)) from None
             request.app.state.map_data = md
-    md.start()
+    # agent (stage 4): an agent below the level run reads only a stored layout; it does not start computing one
+    from . import agent
+    md.start(compute=not (agent.is_agent(request) and agent.rank(agent.level()) < agent.rank("run")))
     return md
 
 

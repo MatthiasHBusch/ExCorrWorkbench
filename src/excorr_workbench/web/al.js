@@ -619,12 +619,43 @@
   var typed = {};             // proposal id -> {v, sc}: values typed and not saved yet (kept across re-renders)
   var resultsWaiting = false;
 
+  /* ---- agent (stage 4): who entered, corrected or marked something (by, changed_by, marked_by, history) ---- */
+  function resultOf(id) {
+    return (C.results || []).filter(function (r) { return r.id === id; })[0] || null;
+  }
+  function whoMark(rec) {
+    if (!rec) return "";
+    var hist = (rec.history || []).map(function (x) {
+      var o = x.old || {}, n = x.new || {};
+      return timeOf(x.at) + " corrected by " + (x.by === "agent" ? "an agent" : "you") + ": " +
+        (o.value_given || o.IE) + " " + (o.entered_as || "IE") + " to " + (n.value_given || n.IE) + " " + (n.entered_as || "IE");
+    });
+    var agentDid = rec.by === "agent" || rec.changed_by === "agent" || rec.marked_by === "agent" ||
+      (rec.history || []).some(function (x) { return x.by === "agent"; });
+    if (!agentDid && !hist.length) return "";
+    var title = [rec.by === "agent" ? "entered by an agent" : rec.marked_by === "agent" ? "marked by an agent" :
+      (rec.by ? "entered by you" : "")].concat(hist).filter(Boolean).join("\n");
+    return ' <span class="badge-agent' + (agentDid ? "" : " plain") + '" title="' + esc(title) + '">' +
+      (agentDid ? "agent" : "corrected") + "</span>";
+  }
+  function historyBox() {
+    var log = (C.log || []).slice().reverse();
+    if (!log.length) return "";
+    return '<details class="history"><summary>History (' + plural(log.length, "change") + ")</summary><ul>" +
+      log.map(function (e) {
+        return "<li><span class=\"muted\">" + esc(timeOf(e.at)) + "</span> " + (e.by === "agent" ?
+          '<span class="badge-agent" title="done by an agent through the app">agent</span> ' : "") + esc(e.what) + "</li>";
+      }).join("") + "</ul></details>";
+  }
+  /* ---- end agent (stage 4) ---- */
+
   function valueCell(p) {
     if (p.state === "measured") {
-      return ipie(p.measured_IP) + ' <button data-edit="' + esc(p.result) + '">correct</button> <button data-rm="' +
-        esc(p.result) + '">remove</button>';
+      return ipie(p.measured_IP) + whoMark(resultOf(p.result)) + ' <button data-edit="' + esc(p.result) +
+        '">correct</button> <button data-rm="' + esc(p.result) + '">remove</button>';
     }
-    if (p.state === "not_measured") return '<span class="muted">not measured</span> <button data-undo="' + esc(p.id) + '">undo</button>';
+    if (p.state === "not_measured") return '<span class="muted">not measured</span>' + whoMark({ marked_by: p.marked_by }) +
+      ' <button data-undo="' + esc(p.id) + '">undo</button>';
     return '<input type="text" data-v="' + esc(p.id) + '" aria-label="measured value of ' + esc(p.name || p.smiles) + '"> ' +
       '<select data-sc="' + esc(p.id) + '"><option value="IE">IE %</option><option value="IP">IP</option></select> ' +
       '<button data-save="' + esc(p.id) + '">save</button> <button data-nm="' + esc(p.id) + '" title="it leaves the ' +
@@ -679,10 +710,11 @@
       h.push('<div class="round"><h3>Results not proposed by a round</h3><table class="al"><thead><tr><th>name</th><th>SMILES</th>' +
         "<th>measured</th><th>entered</th></tr></thead><tbody>" + free.map(function (r) {
           return '<tr data-key="' + esc(r.key) + '"><td>' + esc(r.name) + '</td><td class="smi mono" title="' + esc(r.smiles) + '">' +
-            esc(r.smiles) + "</td><td>" + ipie(r.IP) + ' <button data-edit="' + esc(r.id) + '">correct</button> <button data-rm="' +
+            esc(r.smiles) + "</td><td>" + ipie(r.IP) + whoMark(r) + ' <button data-edit="' + esc(r.id) + '">correct</button> <button data-rm="' +
             esc(r.id) + '">remove</button></td><td class="small">' + esc(timeOf(r.measured_at)) + "</td></tr>";
         }).join("") + "</tbody></table></div>");
     }
+    h.push(historyBox());                             // agent (stage 4): who changed what
     el.innerHTML = h.join("");
     Array.prototype.forEach.call(el.querySelectorAll("[data-v]"), function (inp) {
       var t = typed[inp.getAttribute("data-v")];

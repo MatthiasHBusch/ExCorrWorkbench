@@ -55,12 +55,19 @@ it.
 | off | nothing of the running app: no page, no samples of yours, no campaigns. The tools on the data of ExCorr 2.0 (above) keep working: they read the public data, not your session | `guide` |
 | look | see what you see: the open pages and what they show, your samples and their imports, your campaigns, the status of the models; predictions with the models that are ready | `pages`, `own_imports`, `own_rows`, `models_status`, `predict`, `campaign_list`, `campaign_get`, `job_status`; `campaign_transfer` with `check_only`, `uncertainty_check` with `estimate_only` or a check's id |
 | steer | as look, and change what you see: open a page, set the filters of the data view or the map, select a row or a structure, open a campaign and scroll to a section, fill the rows of Predict (not run them), show you a note | `open_page`, `set_view`, `show_note` |
-| edit | as steer, and change your data: read a table of your measurements (rows the agent gives, or a file you name), check and add them, remove an import, create and change campaigns, set a pool, enter and correct results you give it, mark proposals, add results to your data, change the training settings | `own_preview`, `own_check`, `own_add`, `own_remove`, `set_training`, `campaign_create`, `campaign_pool`, `campaign_settings`, `campaign_result`, `campaign_not_measured`, `campaign_transfer`, `campaign_delete` |
+| edit | as steer, and change your data: read a table of your measurements (rows the agent gives, or a file you name), check and add them, remove an import, create and change campaigns, set a pool, enter and correct results you give it, mark proposals, add results to your data, change the training settings. When your samples or the training settings change, the models of Predict are fitted again in the background, as when you make the change | `own_preview`, `own_check`, `own_add`, `own_remove`, `set_training`, `campaign_create`, `campaign_pool`, `campaign_settings`, `campaign_result`, `campaign_not_measured`, `campaign_transfer`, `campaign_delete` |
 | run | as edit, and start computations: prepare the models, propose a batch, run an uncertainty check, cancel a job | `prepare_models`, `campaign_propose`, `uncertainty_check`, `job_cancel` |
 
 The default is **steer**. A step above the level is refused and changes nothing; the agent is told which level it
 needs and that only you can change it, and should ask you. Some things no agent can do at any level: send or prepare
 the mail to the authors, open a file dialog, write a file, choose the data file, stop the workbench, change the level.
+
+What a page does because of the agent counts as the agent's: when the agent opens a page or changes what it shows,
+the page's own requests carry the agent's mark until you click or type in the page yourself. So a page the agent
+opens does not start work the level does not allow: the page Predict, opened by the agent at level steer, does not
+start preparing its models (that needs run); the line of the agent says what was not started. Looking (level look)
+does not start the computation of the map or a refit of the models either. What the agent sets on a page is kept only
+as the view (filters, the open campaign, the rows of Predict), never your choice of models.
 
 What you see of it:
 
@@ -69,19 +76,29 @@ What you see of it:
   with its full path.
 - **A line** when the agent changed the view, for example "The agent opened the page Active learning with campaign,
   section", with **Undo**, which brings back what the page showed before.
-- **Notes** of the agent ("The agent: …") at the top right of the page; × closes one.
-- **Marks in your data**: an import the agent added carries `by: "agent"`, and a campaign keeps a log of the agent's
-  changes (a result it entered is marked `by: "agent"`).
+- **Notes** of the agent ("The agent: …") at the top right of the page: at most five at a time (an older one goes
+  when a new one comes); × closes one, "dismiss all" all of them.
+- **Who changed your data**, written with the change itself: an import the agent added shows **agent** in the list of
+  Your data; results the agent entered, corrected or marked show **agent** on the page Active learning (the badge's
+  tooltip lists the corrections with the values before and after); each campaign has a **History** of its changes,
+  yours and the agent's. When you add results the agent entered to your data, the import says how many of its values
+  were entered by an agent, and so does each such sample (its messages).
 
 Files: the agent may give the rows of a table itself, or name a file with a table ending of the import (.csv, .tsv,
-.txt, .xlsx, .xlsm, .parquet). The workbench reads that file once, at level edit; the pages themselves read only files
-you chose in their file dialog.
+.txt, .xlsx, .xlsm, .parquet), at level edit. A named file is read only when you allow it: either you chose that very
+file in a file dialog of the workbench since it started, or the page asks you ("The agent wants to read this file
+once", with the full path) and you click **Allow once**. Only your own click answers; without an open page, or
+without an answer within a minute, the file is not read. Only full local paths are accepted (no network shares or
+device paths). The pages themselves read only files you chose in their file dialog.
 
 **What the level is, and what it is not.** It is a rule for agents that work through the workbench's MCP server: the
 server sends every request of the agent with a mark, the workbench refuses a marked request above the level, and the
 page checks every command again before it shows it. It is not a protection against other programs: any program on
 this computer that calls the workbench directly acts as you (the workbench has no accounts), and a program could
-send the mark as well. Keep the level as low as your work allows, and look at the activity list.
+send the mark as well. Such a program could also pose as an open page of the workbench and tell the agent what the
+"page" shows (the agent reads what pages publish, at most 1,000 characters of words and 20,000 of state per page);
+the agent then works from what that program says. Keep the level as low as your work allows, and look at the
+activity list.
 
 ### Leading a campaign
 
