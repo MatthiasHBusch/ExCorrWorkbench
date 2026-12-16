@@ -2,7 +2,7 @@
 checking and adding them to the store on this computer, listing, removing and exporting them. Thin: the work is done
 by own.py. A table read here is kept in memory under a token (own.Tables), so check and add do not read the file
 again; an unknown or expired token answers 410, and the page asks to load the file again."""
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import files, own
@@ -46,6 +46,22 @@ def _table(token):
     return hit
 
 
+# ---- stage 2 (training sets): after a change of the store the models are refitted in the background ----
+def _refit(request: Request) -> dict:
+    """Tell the prediction service (if the page Predict made one) that the store changed; what the page of Your
+    data says about it: whether the samples are used, and the rough refit time (predict.FIT_SECONDS)."""
+    svc = getattr(request.app.state, "prediction", None)
+    if svc is None:
+        from . import training
+        sp = training.settings()
+        return {"use_own": sp["use_own"], "own_factor": sp["own_factor"], "refitting": False, "refit_seconds": None}
+    svc.training_changed()
+    t = svc.training_status()
+    return {"use_own": t["use_own"], "own_factor": t["own_factor"], "refitting": bool(t["stale"] and t["use_own"]),
+            "refit_seconds": t["refit_seconds"]}
+# ---- end stage 2 ----
+
+
 @router.get("/state")
 def state():
     return own.state()
@@ -77,7 +93,7 @@ def check(q: CheckQ, ds: Dataset = Depends(dataset)):
 
 
 @router.post("/add")
-def add(q: AddQ, ds: Dataset = Depends(dataset)):
+def add(q: AddQ, request: Request, ds: Dataset = Depends(dataset)):
     t, cache = _table(q.token)
     try:
         res = own.add(t, q.mapping, ds.df, skip_duplicates=q.skip_duplicates, label=q.label, data_path=ds.path,
@@ -86,7 +102,9 @@ def add(q: AddQ, ds: Dataset = Depends(dataset)):
         raise HTTPException(400, str(e)) from None
     except OSError as e:
         raise HTTPException(500, f"The samples cannot be saved: {e}") from None
-    return clean({**res, "state": {k: v for k, v in own.state().items() if k in ("samples", "batches")}})
+    models = _refit(request) if res.get("added") else None                          # stage 2
+    return clean({**res, "state": {k: v for k, v in own.state().items() if k in ("samples", "batches")},
+                  "models": models})
 
 
 @router.get("/batches")
@@ -100,14 +118,14 @@ def rows(batch: str | None = None, offset: int = 0, limit: int = 100):
 
 
 @router.delete("/batches/{batch_id}")
-def remove(batch_id: str):
+def remove(batch_id: str, request: Request):
     try:
         n = own.remove_batch(batch_id)
     except KeyError:
         raise HTTPException(404, f"No batch {batch_id!r}.") from None
     except OSError as e:
         raise HTTPException(500, f"The samples cannot be saved: {e}") from None
-    return clean({"removed": n, **batches()})
+    return clean({"removed": n, **batches(), "models": _refit(request) if n else None})          # stage 2
 
 
 @router.post("/export")

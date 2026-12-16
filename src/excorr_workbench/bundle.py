@@ -75,7 +75,7 @@ def _wait(pred, timeout, what):
 def build(ds, out, compute=True, cache=None, log=print) -> pathlib.Path:
     """Pack the bundle of the loaded build into `out`; with compute, first compute what the cache lacks (the map
     layout, the models and their portable files, the calibration: about five minutes the first time)."""
-    from . import prediction, space
+    from . import prediction, space, training
     from .modeling import predict
     cache = pathlib.Path(cache) if cache else config.cache_dir()
     if compute:
@@ -85,7 +85,7 @@ def build(ds, out, compute=True, cache=None, log=print) -> pathlib.Path:
         _wait(lambda: md.state in ("ready", "error"), 1800, "the map layout")
         if md.state == "error":
             raise BundleError(f"the map layout failed: {md.error}")
-        svc = prediction.Service(ds, cache=cache)
+        svc = prediction.Service(ds, cache=cache, spec=training.RELEASE)     # ExCorr 2.0 alone, never own samples
         svc.prepare(list(BUNDLED_MODELS))
         log("models and calibration: preparing (about four minutes the first time)")
         _wait(lambda: not svc.status()["preparing"], 3600, "the models and the calibration")

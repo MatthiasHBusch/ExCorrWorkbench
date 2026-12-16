@@ -136,9 +136,59 @@
     return status && chosen && chosen.length && chosen.every(function (m) { return status.ready_models.indexOf(m) >= 0; });
   }
 
+  /* ---------------------------------------------------------------- training set (ExCorr 2.0, with your samples) */
+  function fitTime(s) { return s >= 90 ? "about " + Math.round(s / 60) + " min" : "about " + s + " s"; }
+
+  function trainingHtml(t) {
+    if (!t) return "";
+    var h = ['<div class="train">'];
+    h.push("<p>Trained on <b>" + esc(t.ready ? t.ready.label : "…") + "</b>." +
+      (t.stale ? ' <span class="warn">A newer training set is being prepared' +
+        (t.preparing ? " (" + esc(t.preparing.label) + ")" : "") + " in the background, " + esc(fitTime(t.refit_seconds)) +
+        " on a fast PC; the models above answer until it is ready.</span>" : "") + "</p>");
+    if (!t.fixed) {
+      h.push('<p class="small"><label title="Fit the models on ExCorr 2.0 together with the samples of the page Your ' +
+        'data"><input type="checkbox" id="tr-use"' + (t.use_own ? " checked" : "") + "> use my samples</label> " +
+        '<span class="muted">(' + esc(String(t.own_in_store)) + (t.own_in_store === 1 ? " sample" : " samples") +
+        ' stored, page <a href="own.html">Your data</a>)</span> · each counts <input type="number" id="tr-f" min="' +
+        t.factor_range[0] + '" max="' + t.factor_range[1] + '" step="0.5" value="' + esc(String(t.own_factor)) + '"' +
+        (t.use_own ? "" : " disabled") + ' title="weight of one of your samples relative to one row of ExCorr 2.0 (' +
+        t.factor_range[0] + " to " + t.factor_range[1] + ')"> times a row of ExCorr 2.0 <span class="warn" id="tr-err">' +
+        "</span></p>");
+    }
+    h.push('<p class="small muted">' + esc("Expected error: " + t.calibration + ".") + "</p></div>");
+    return h.join("");
+  }
+
+  function setTraining(body) {
+    var err = document.getElementById("tr-err");
+    EXR.api("predict/training", body).then(function (st) {
+      status = st; renderPrep(); poll();
+    }).catch(function (e) {
+      if (err) err.textContent = e.message;
+      refresh(false);
+    });
+  }
+
+  function wireTraining() {
+    var use = document.getElementById("tr-use"), f = document.getElementById("tr-f");
+    if (use) use.onchange = function () { setTraining({ use_own: use.checked }); };
+    if (f) f.onchange = function () {
+      var v = parseFloat(String(f.value).replace(",", ".")), t = status && status.training;
+      var lo = t ? t.factor_range[0] : 1, hi = t ? t.factor_range[1] : 50;
+      if (!(v >= lo && v <= hi)) {
+        document.getElementById("tr-err").textContent = "Give a number from " + lo + " to " + hi + ".";
+        return;
+      }
+      setTraining({ own_factor: v });
+    };
+  }
+
   function renderPrep() {
     var st = status, box = document.getElementById("prep");
     if (!st) return;
+    var act = document.activeElement;
+    if (act && act.id === "tr-f") return;              // not while the weight is being typed (drawn after it)
     var h = ['<h3>Models</h3><div class="mods">'];
     st.models.forEach(function (m) {
       var hint = m.ready ? "ready" : m.cached ? "stored, read in a second" : "fitted on every row once, about " +
@@ -148,6 +198,7 @@
         ' <span class="small muted">(' + esc(m.ready ? "ready" : hint) + ")</span></label>");
     });
     h.push("</div>");
+    h.push(trainingHtml(st.training));
     if (st.steps.length) {
       h.push('<ul class="steps">' + st.steps.map(function (s) {
         var icon = { done: "✓", running: "…", failed: "✗" }[s.state] || "·";
@@ -166,7 +217,7 @@
     }
     if (!st.preparing && !ready()) {
       h.push('<p class="small">The chosen models are not ready. <button id="prep-go">Prepare them</button></p>');
-    } else if (st.preparing) {
+    } else if (st.preparing && !(st.training && st.training.stale)) {
       h.push('<p class="small muted">Preparing in the background, once per data build; models and calibration are ' +
         "stored and read in seconds at later starts. You can enter compounds meanwhile.</p>");
     } else if (!st.calibrated) {
@@ -185,6 +236,7 @@
     });
     var go = document.getElementById("prep-go");
     if (go) go.onclick = prepare;
+    wireTraining();
   }
 
   /* ---------------------------------------------------------------- query table */
@@ -930,7 +982,8 @@
     if (!result) { box.innerHTML = ""; return; }
     var recs = result.records;
     var h = ['<h2>Results <span class="small muted">(IP, with IE in brackets; models: ' +
-      esc(result.models.join(", ")) + "; data build " + esc(result.build) + ")</span></h2>"];
+      esc(result.models.join(", ")) + "; data build " + esc(result.build) +
+      (result.training ? "; trained on " + esc(result.training.label) : "") + ")</span></h2>"];
     var calModel = (recs.map(function (r) { return metricOf(r, "calibration", "expected_abs_error"); })
       .filter(Boolean)[0] || {}).meaning || "";
     calModel = (/cross-validation by paper group of (\w+)/.exec(calModel) || [])[1] || "compact";
@@ -1053,7 +1106,10 @@
         return "<tr><td>" + '<img alt="" src="' + EXR.svgSrc(a.smiles, "s") + '"></td><td>' + esc(a.name || a.smiles) +
           "</td><td>" + a.similarity.toFixed(2) + "</td><td>" + a.values + " (" + a.papers + ")</td><td>" + effText(a.mean_ip, true) +
           "</td><td>" + effText(a.min_ip) + " to " + effText(a.max_ip) + "</td><td>" + esc(a.level) + "</td><td>" +
-          (a.dois || []).map(function (x) { return EXR.doiLink ? EXR.doiLink(x) : esc(x); }).join("<br>") + "</td></tr>";
+          (a.dois || []).map(function (x) { return EXR.doiLink ? EXR.doiLink(x) : esc(x); })
+            .concat(a.own_values ? ['<span class="ownmark" title="' + esc(a.own_values + " of these values are your own " +
+              "samples (page Your data)") + '">your sample: ' + esc((a.batches || []).join(", ")) + "</span>"] : [])
+            .join("<br>") + "</td></tr>";
       }).join("") + "</tbody></table></div>";
   }
 })();

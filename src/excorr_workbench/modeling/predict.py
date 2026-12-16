@@ -7,12 +7,17 @@ reloaded (a page fits once per build and model, not per request).
     check(items, rows=None) -> dict                        what build_queries reads from each item, without a model
                                                            (the page's "read as" line)
     options(rows) -> dict                                  suggestion lists for the page's inputs, from the rows
-    fit(name, d, **settings) -> model                      a model fitted on every row of d (no row, no value filtered)
+    fit(name, d, weights=None, **settings) -> model        a model fitted on every row of d (no row, no value
+                                                           filtered), with row weights for a training set with own
+                                                           samples (training.py)
     save(model, path), load(path, build=None, key=None)    pickle with the build id, the model's info, the store key
                                                            and a format
     get(name, d, folder=None, **settings) -> (model, loaded)  the stored pickle of this build, settings and
                                                            versions, else the portable file, else fit and store both
-                                                           (info["loaded_from"]: pickle / portable / fitted)
+                                                           (info["loaded_from"]: pickle / portable / fitted); with
+                                                           weights and set_id (training.set_id) the stored pickle of
+                                                           that training set, else a weighted fit (get_own; old own
+                                                           sets pruned by prune_own)
     save_portable(model, path), load_portable(path, d=None),   the LightGBM models (compact, lgbm_fp, cond) without
     read_portable(...) -> (model | None, reason),              pickle: gzip JSON with LightGBM's text models, for
     portable_file(name, build, settings=None, folder=None)     any library versions (pre-trained models shipped with
@@ -700,9 +705,12 @@ def check(items, rows: pd.DataFrame | None = None, materials: dict | None = None
 
 
 # ================================================================================================ models for use
-def fit(name: str, d: pd.DataFrame, **settings):
-    """Model `name` (models.MODELS) fitted on every row of d: the model for use. No row and no value is left out."""
-    return models_mod.make(name, **settings).fit(d, d["y"])
+def fit(name: str, d: pd.DataFrame, *, weights=None, **settings):
+    """Model `name` (models.MODELS) fitted on every row of d: the model for use. No row and no value is left out.
+    weights: one per row (a training set with own samples, training.py), else every row counts 1."""
+    if weights is None:
+        return models_mod.make(name, **settings).fit(d, d["y"])
+    return models_mod.make(name, **settings).fit(d, d["y"], sample_weight=weights)
 
 
 def models_dir() -> pathlib.Path:
@@ -805,9 +813,9 @@ def load(path, build: str | None = None, key: dict | None = None):
     return obj["model"]
 
 
-def get(name: str, d: pd.DataFrame, folder=None, **settings):
+def get(name: str, d: pd.DataFrame, folder=None, *, weights=None, set_id=None, **settings):
     """(model, loaded): the model `name` with these settings for the build of d, from the first source that has a
-    valid one:
+    valid one (a training set with own samples: get_own, when set_id is given and is not the build id):
       1. the pickle store (model_file): same build, settings and versions (store_key); fast, but only for the
          library versions that wrote it;
       2. the portable file (portable_file; LightGBM models compact, lgbm_fp and cond only): same build, settings,
@@ -818,6 +826,10 @@ def get(name: str, d: pd.DataFrame, folder=None, **settings):
     gave the model: "pickle", "portable" or "fitted"; info["refit_because"] why stored files were not used;
     info["not_stored"] why a new fit could not be stored (it is used all the same)."""
     build = d.attrs.get("build", "unknown")
+    if set_id is not None and set_id != build:
+        return get_own(name, d, set_id, weights, folder, **settings)
+    if weights is not None:
+        raise ValueError("weighted rows are a training set of their own: give its id (set_id)")
     f = model_file(name, build, settings, folder)
     why = []
     if f.exists():
@@ -846,6 +858,77 @@ def get(name: str, d: pd.DataFrame, folder=None, **settings):
         except OSError as e:                                   # a full or read-only disk: use the model unstored
             m.info["not_stored"] = (m.info.get("not_stored", "") + f" {target.name}: {type(e).__name__}: {e}").strip()
     return m, False
+
+
+# ================================================================================================ own training sets
+OWN_KEEP = 2                   # own training sets whose stored files are kept per model (the most recently used)
+OWN_TAG = "-own-"              # in the id of a training set with own samples (training.set_id), never in a build id
+
+
+def get_own(name: str, d: pd.DataFrame, set_id: str, weights, folder=None, **settings):
+    """(model, loaded) for a training set with own samples (training.py): the pickle stored under the set's id
+    (model_file(name, set_id, ...): same id, build, settings and versions), else a fit with the weights, stored as a
+    pickle only (no portable file is written or read: those are the shipped models of a release build). After a
+    fit, the files of all but the OWN_KEEP most recently used own sets of this model are removed (prune_own); the
+    files of a plain release build are never touched. info["training_set"] holds the set's id."""
+    build = d.attrs.get("build", "unknown")
+    if OWN_TAG not in set_id:
+        raise ValueError(f"{set_id!r} is not the id of a training set with own samples")
+    if weights is None or len(weights) != len(d):
+        raise ValueError("a training set with own samples needs one weight per row")
+    f = model_file(name, set_id, settings, folder)
+    why = []
+    if f.exists():
+        try:
+            m = load(f, build, key=store_key(name))
+            if (m.info.get("training_set") or {}).get("id") != set_id:
+                raise ValueError("fitted on another training set")
+            m.info["loaded_from"] = "pickle"
+            try:
+                os.utime(f)                                    # most recently used: kept by prune_own
+            except OSError:
+                pass
+            return m, True
+        except Exception as e:                                 # noqa: BLE001 - any failure: fit again
+            why.append(f"pickle: {type(e).__name__}: {e}")
+    m = fit(name, d, weights=weights, **settings)
+    m.info["loaded_from"] = "fitted"
+    m.info["training_set"] = {"id": set_id, "own_rows": d.attrs.get("own_rows"), "own_factor": d.attrs.get("own_factor")}
+    if why:
+        m.info["refit_because"] = "; ".join(why)
+    try:
+        save(m, f)
+    except OSError as e:                                       # a full or read-only disk: use the model unstored
+        m.info["not_stored"] = f"{f.name}: {type(e).__name__}: {e}"
+    prune_own(name, folder)
+    return m, False
+
+
+def prune_own(name: str, folder=None, keep: int = OWN_KEEP) -> list[pathlib.Path]:
+    """Remove the stored files of model `name` of all but the `keep` most recently used own training sets (by the
+    newest modification time of a set's files); returns the files removed. Files of a release build (no OWN_TAG in
+    the name) are never removed."""
+    folder = pathlib.Path(folder or models_dir())
+    sets: dict = {}
+    for p in folder.glob(f"*{OWN_TAG}*__{name}__v*.pkl.gz"):
+        sid = p.name.split("__", 1)[0]
+        if OWN_TAG not in sid or p.name.split("__")[1] != name:
+            continue
+        try:
+            t = p.stat().st_mtime_ns
+        except OSError:
+            continue
+        sets.setdefault(sid, []).append((t, p))
+    order = sorted(sets, key=lambda s: max(t for t, _ in sets[s]), reverse=True)
+    gone = []
+    for sid in order[keep:]:
+        for _, p in sets[sid]:
+            try:
+                p.unlink()
+                gone.append(p)
+            except OSError:                                    # in use by another process: next time
+                pass
+    return gone
 
 
 # ================================================================================================ portable files

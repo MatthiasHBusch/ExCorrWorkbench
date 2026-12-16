@@ -70,13 +70,42 @@
       "query (medium, concentration, material), so that they can be compared with the measured data.</p>" +
       "<p><b>Your samples are stored on this computer only</b>, in the folder " +
       '<span class="mono folder">' + esc(ST.folder) + "</span>, and nothing is sent anywhere. They are kept apart " +
-      "from ExCorr 2.0 and never written into its data file. In this version they are stored and shown; the " +
-      "models do not use them yet.</p>" +
+      "from ExCorr 2.0 and never written into its data file. " + '<span id="o-train"></span></p>' +   // stage 2
       "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. If you want to share yours, " +
       "export them and send the exported file to the authors of ExCorr 2.0 (see the paper or the repository). " +
       '<button id="o-export">Export for sending…</button></p>';
     document.getElementById("o-export").onclick = exportAll;
+    loadTraining();
   }
+
+  /* ---- stage 2: whether the models of the page Predict use the samples (training set, see training.py) ---- */
+  function fitTime(s) { return s >= 90 ? "about " + Math.round(s / 60) + " min" : "about " + s + " s"; }
+
+  function loadTraining() {
+    return EXR.api("predict/status").then(function (st) {
+      var t = st.training, el = document.getElementById("o-train");
+      if (!t || !el) return;
+      var link = '<a href="predict.html">Predict</a>';
+      if (!t.use_own) {
+        el.innerHTML = "The models of the page " + link + " do not use them now (switched off there: \"use my samples\").";
+        return;
+      }
+      el.innerHTML = "The models of the page " + link + " are fitted on ExCorr 2.0 and your samples, each sample " +
+        "counting " + esc(String(t.own_factor)) + " times a row of ExCorr 2.0 (the switch and the weight are on that " +
+        "page; the expected error there stays the one of ExCorr 2.0 alone)." +
+        (t.ready ? " The models ready now: " + esc(t.ready.label) + "." : "") +
+        (t.stale ? " A refit with the current samples is running in the background." : "");
+    }).catch(function () { /* the line stays empty */ });
+  }
+
+  function refitText(m) {
+    if (!m) return "";
+    if (!m.use_own) return " The models do not use your samples (switched off on the page Predict).";
+    if (m.refitting) return " The models of Predict are being refitted with your samples in the background (" +
+      fitTime(m.refit_seconds) + " on a fast PC); until then they answer as before.";
+    return " The models of Predict will be fitted with your samples when that page prepares them.";
+  }
+  /* ---- end stage 2 ---- */
 
   function wire() {
     document.getElementById("o-load").onclick = function () { load(null); };
@@ -505,8 +534,9 @@
     b.textContent = "Adding…";
     call("own/add", { token: T.token, mapping: assign, skip_duplicates: skipDup(),
       label: document.getElementById("o-label").value }).then(function (r) {
-      closeMap(r.message + (r.batch ? " Stored as " + (r.batch.label || r.batch.id) + "." : ""));
+      closeMap(r.message + (r.batch ? " Stored as " + (r.batch.label || r.batch.id) + "." : "") + refitText(r.models));
       loadBatches();
+      loadTraining();
     }).catch(function (e) {
       if (e.status === 410) { closeMap(); message(e.message, true); return; }
       message(e.message, true);
@@ -561,8 +591,9 @@
         if (sureDel !== id) { sureDel = id; renderBatches(total); return; }       // asks once
         sureDel = null;
         call("own/batches/" + encodeURIComponent(id), undefined, "DELETE").then(function (r) {
-          message("Removed " + plural(r.removed, "sample") + ".");
+          message("Removed " + plural(r.removed, "sample") + "." + refitText(r.models));
           loadBatches();
+          loadTraining();
         }).catch(function (e) { message(e.message, true); });
       };
     });

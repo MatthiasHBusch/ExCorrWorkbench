@@ -37,9 +37,9 @@ What this version does:
 | chemical space map | one point per structure, coloured by IP (accelerators turn red; colour limits IP -1 and 2, that is IE -900 % and 99 %, by default, each can be changed or switched off), zoom, select, click for its values and sources |
 | predictions | page Predict: compounds and conditions in, a prediction with its 90 % interval and the uncertainty metrics out (distance to the measured compounds and conditions, near compounds with their values, model spread, the cross-validated error at that distance, a domain verdict); in the web app, not as an agent tool |
 | model comparison | cross-validation of models on a selection, from the command line (see the README) |
-| your data | page Your data: your own measurements from a CSV, Excel or parquet table, columns assigned to those of ExCorr 2.0, checked for duplicates, stored on this computer apart from ExCorr 2.0 (section below) |
+| your data | page Your data: your own measurements from a CSV, Excel or parquet table, columns assigned to those of ExCorr 2.0, checked for duplicates, stored on this computer apart from ExCorr 2.0, and used by the models of the page Predict with a weight you choose (section below) |
 
-Not in this version: pages per compound, paper, material or medium; training models in the web app (also with your own samples); planning of experiments in batches (active learning).
+Not in this version: pages per compound, paper, material or medium; training models of your own choice in the web app (the page Predict fits its fixed models, with your samples if you want, section below); planning of experiments in batches (active learning).
 
 ## Your own data
 
@@ -54,8 +54,25 @@ What is stored, and where: the samples are kept on this computer only, in the fo
 folder (Windows: `%LOCALAPPDATA%\ExCorrWorkbench\data\own`): `samples.parquet` (one row per sample: the columns
 as given, the same values read the way the prediction reads a query, IE and IP, and the import it came from) and
 `batches.json` (one entry per import). Nothing is sent anywhere. The samples are kept apart from ExCorr 2.0: the
-release file is never written, and the samples are not mixed into its rows or its statistics. In this version the
-samples are stored, shown and exported; the models do not use them yet.
+release file is never written, and the samples are not mixed into its rows or its statistics.
+
+The models of the page Predict use your samples (unless you switch off "use my samples" there). Their **training
+set** is then ExCorr 2.0 followed by your samples that have a readable structure and a value (a sample without a
+base metal or medium counts, with those inputs missing); the value is read as IP exactly as in the paper (IE capped
+at 99.99 % from above only, accelerators kept). Each of your samples counts as a number of rows of ExCorr 2.0, its
+**weight**: 3 by default ("slightly up-weighted"), adjustable from 1 to 50 on the page Predict. Your samples also
+count as measured compounds in the uncertainty metrics: a near compound that is yours is marked "your sample" with
+the label of its import instead of a DOI. The **expected error** (the calibration) stays the one of ExCorr 2.0 alone:
+it comes from a cross-validation on ExCorr 2.0 and is not recomputed with your samples.
+
+When you add or remove an import, or change the switch or the weight, the models are fitted again in the background
+(about a minute on a fast PC for the three default models; the page Predict shows the progress). Until they are
+ready, the earlier models answer, and every result names the training set it was made with (also in the saved
+table: training_set, training_own_samples, training_own_factor). The models fitted with your samples are stored in
+the cache folder (`models`, files named after the data build, `-own-` and a short code of the training set); the
+files of the two most recently used training sets per model are kept, older ones removed; the models of ExCorr 2.0
+alone are never removed by this. Without samples of yours (or with the switch off) the models are exactly those of
+ExCorr 2.0. Your samples never enter ExCorr 2.0: its file is only read, and the combined rows exist only in memory.
 
 Duplicates: two rows count as the same experiment when they agree in the compound (the first block of the
 InChIKey), the base metal, the medium family and its molarity, the inhibitor concentration, the temperature, the

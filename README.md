@@ -82,7 +82,7 @@ use it through MCP.
   (base metal, composition with its basis, medium, numbers) and the messages, before predicting.
 - The models of the loaded build are prepared once in the background (training rows, reference, each model fitted on
   every row, the calibration by a 5-fold cross-validation of the compact model, about 4 minutes on the first start
-  without the precomputed results) and stored in the cache folder; later starts read them in seconds. API: `/api/predict/status`, `/prepare`,
+  without the precomputed results) and stored in the cache folder; later starts read them in seconds. API: `/api/predict/status`, `/prepare`, `/training` (own samples, below),
   `/api/predict`, `/table`, `/export`, `/options` (suggestion lists), `/check` (what is read from each row, no model
   needed) (`prediction.py`, `routes_predict.py`).
 
@@ -105,9 +105,27 @@ use it through MCP.
 - The store: `samples.parquet` and `batches.json` in the folder `own` of the data folder, never next to the release
   file and never mixed into it. A sample holds the columns as given, the harmonised query-frame columns of
   `predict.build_queries`, IE and IP, and its batch. Batches are listed, shown and removed; all samples are exported
-  as CSV or Excel in ExCorr 2.0 column names (to send them to the authors for a later release, if one wants to). In
-  this version the samples are stored and shown, not yet used by the models. API: `/api/own/state`, `/read`,
-  `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export` (`own.py`, `routes_own.py`).
+  as CSV or Excel in ExCorr 2.0 column names (to send them to the authors for a later release, if one wants to).
+  API: `/api/own/state`, `/read`, `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export`
+  (`own.py`, `routes_own.py`).
+- Training sets (`training.py`): the models of the page Predict are fitted on ExCorr 2.0 followed by the usable own
+  samples (readable structure and a value; a missing base metal or medium stays missing), as the settings say:
+  `use_own` (default on) and `own_factor`, the weight of one own sample relative to one row of ExCorr 2.0 (default 3,
+  1 to 50; kept in `config.json` under `training`). A training set is described by a small spec
+  (`{"use_own", "own_factor"}`; `training.build(release_rows, spec)` gives its frame, row weights and id). Its id is
+  the release build id when no own row is used, so nothing differs from a workbench without own samples (same
+  frame, model files, predictions and calibration); otherwise `<build>-own-<hash>` over the own rows' inputs, values,
+  bootstrap groups (`paper_group` `own:<batch>`) and weights in a fixed order (labels and the order of imports do not
+  count). Models of such a set are fitted with the weights and stored as pickles under the id in the cache folder
+  (`models/<build>-own-<hash>__<model>__v….pkl.gz`; no portable file); the files of the two most recently used own
+  sets per model are kept (`predict.prune_own`), the files of the release build never removed. The calibration
+  (expected error by distance) stays the one of ExCorr 2.0 alone. The uncertainty reference is built on the combined
+  rows: an own sample counts as a measured compound, shown as "your sample" with its import's label instead of a
+  DOI. After a change of the store or the settings the service refits in the background; the ready models answer
+  until the new ones replace them, and each result (and the saved table) names its training set. API:
+  `/api/predict/status` (part `training`: `use_own`, `own_factor`, `own_in_store`, `own_rows_used`, `ready_id`,
+  `preparing_id`, `stale`, `refit_seconds`), POST `/api/predict/training` `{use_own?, own_factor?}`. Own samples
+  never enter ExCorr 2.0: the release table is only read.
 
 ## Model core (library)
 
@@ -332,6 +350,7 @@ src/excorr_workbench/
   own.py          the page Your data: own samples read, assigned, checked for duplicates and stored apart
                   from the release (data folder, own/)
   routes_own.py   API of the page Your data (/api/own/...)
+  training.py     training sets: ExCorr 2.0 with or without the own samples, their weight, the set's id
   files.py        the operating system's file dialog (/api/files/dialog) and the paths it returned
   scale.py        the scales IP and IE (the cap at 99.99 %)
   deps.py         shared pieces of the API modules

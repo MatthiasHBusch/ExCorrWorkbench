@@ -42,6 +42,9 @@ interval from each chosen model, how far the molecule and the conditions are fro
 values of near compounds with their sources, how much the models disagree, the error that predictions this far from
 their training data had in the cross-validation, and a verdict (inside, borderline, outside) with its rules. "Inside"
 means supported by data, not accurate: expect a rough estimate, not a measurement (page `limits`). The prediction is not an agent tool in this version.
+With samples of your own (page Your data) the models are fitted on ExCorr 2.0 and your samples, each counting 3 times
+a row of ExCorr 2.0 by default; the box of the models says which training set is ready, and the switch "use my
+samples" and the weight are there too. The expected error stays the one of ExCorr 2.0 alone (page `overview`).
 
 ## U4 Train a model only on Mg data
 

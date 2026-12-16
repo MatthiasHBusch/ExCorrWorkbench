@@ -22,7 +22,9 @@ Sections of a record:
                  the GP's kernel) to any training row
   near compounds the measured values of the training structures with similarity >= `near` (default 0.5), at the
                  closest condition level they have (same metal and medium, else same metal, else any, as knn): mean,
-                 similarity-weighted mean, SD, range, values, papers, and the analogues with their DOIs; beside it the
+                 similarity-weighted mean, SD, range, values, papers, and the analogues with their DOIs (the user's
+                 own samples of a training set with own rows, training.py: own_values and their batches' labels
+                 instead; an own batch counts as a paper); beside it the
                  typical repeat spread of one compound on one metal and medium. Says so when there is none.
   models         every given model's prediction and interval (IP and IE %), the LightGBM ensembles' member SD, the GP's
                  latent and noise SD, the forest's tree SD, and the disagreement between the models (SD and range)
@@ -118,6 +120,13 @@ class Reference:
         self.skeleton = d["inchikey_skeleton"].astype(str).to_numpy()
         self.name = d["IUPAC"].astype(str).to_numpy() if "IUPAC" in d.columns else np.full(len(d), "")
         self.doi = d["DOI"].astype(str).to_numpy() if "DOI" in d.columns else np.full(len(d), "")
+        # the user's own samples in a training set with own rows (training.py): no DOI, their batch's label instead
+        self.own = (d["own_sample"].fillna(False).astype(bool).to_numpy() if "own_sample" in d.columns
+                    else np.zeros(len(d), bool))
+        self.own_label = (d["own_label"].astype(str).to_numpy() if "own_label" in d.columns
+                          else np.full(len(d), "", dtype=object))
+        self.source = np.array([f"your sample, {lab}" if o else (x or "no DOI")
+                                for o, lab, x in zip(self.own, self.own_label, self.doi)], dtype=object)
         self.cond = _cond_matrix(d)
         self.ph = pd.to_numeric(d["pH"], errors="coerce").to_numpy(float) if "pH" in d.columns else np.full(len(d), np.nan)
         self.cond_sd = np.where(np.nanstd(self.cond, 0) > 0, np.nanstd(self.cond, 0), 1.0)
@@ -317,11 +326,18 @@ def _chemistry(q, ref: Reference, sims, k):
     nn = float(sims[j])
     rows_j = ref.inv == j
     near_name = next((n for n in ref.name[rows_j] if n and n != "nan"), "")
+    mine = rows_j & ref.own
+    own_note = ""
+    if mine.any():                             # measured by the user (training set with own samples)
+        labs = ", ".join(str(x) for x in pd.unique(ref.own_label[mine])[:3])
+        own_note = (f"; your sample{'s' if mine.sum() > 1 else ''} ({labs})" if mine.all() else
+                    f"; measured in ExCorr 2.0 and in your samples ({labs})")
     out.append(metric("nearest_similarity", nn, "Tanimoto (0-1)",
                       "similarity of the structure to the most similar training structure (Morgan bits r2 2048, "
                       "stereo-free parent); 1 = the same structure is in the training data",
                       f"{_pct(nn, ref.loo_nn):.0f} % of the training structures have a nearest other training "
-                      f"structure at most this similar; nearest: {ref.keys[j]}" + (f" ({near_name})" if near_name else "")))
+                      f"structure at most this similar; nearest: {ref.keys[j]}" + (f" ({near_name})" if near_name else "")
+                      + own_note))
     top = np.sort(sims)[::-1][:k]
     out.append(metric(f"top{k}_mean_similarity", float(top.mean()), "Tanimoto (0-1)",
                       f"mean similarity to the {k} most similar training structures: whether there is a neighbourhood "
@@ -420,7 +436,7 @@ def _conditions(q, ref: Reference, sims, gp):
                 continue
             out.append(metric(name, dist, "SD (root mean square over the given numbers)", meaning,
                               f"nearest: {ref.keys[ref.inv[idx]]} at {_cond_text(ref.cond[idx])} "
-                              f"({ref.doi[idx] or 'no DOI'}); compared on {n_cmp} of the {int(given.sum())} numbers "
+                              f"({ref.source[idx]}); compared on {n_cmp} of the {int(given.sum())} numbers "
                               "given"))
     # joint similarity: the GP kernel (structure x numbers x categories) against every training row
     ell = getattr(gp, "ell_", 2.0) if gp is not None else 2.0
@@ -444,7 +460,7 @@ def _conditions(q, ref: Reference, sims, gp):
                       "training mean and averages over the methods for a missing method. 1 = the same structure "
                       "measured under the same conditions",
                       f"row: {ref.keys[ref.inv[j]]}, {ref.metal[j]} in {ref.medium[j]}, {ref.method[j]}, "
-                      f"{_cond_text(ref.cond[j])} ({ref.doi[j] or 'no DOI'})"))
+                      f"{_cond_text(ref.cond[j])} ({ref.source[j]})"))
     return out, info
 
 
@@ -512,12 +528,17 @@ def _near(q, ref: Reference, sims, near):
         if not m.any():
             continue
         yy = ref.y[m]
-        dois = [x for x in pd.unique(ref.doi[m]) if x and x != "nan"][:3]
-        analogues.append({"smiles": str(ref.keys[s]), "name": next((n for n in ref.name[m] if n and n != "nan"), ""),
-                          "similarity": round(float(sims[s]), 3), "values": int(m.sum()),
-                          "papers": int(len(np.unique(ref.paper[m]))), "mean_ip": round(float(yy.mean()), 3),
-                          "min_ip": round(float(yy.min()), 3), "max_ip": round(float(yy.max()), 3),
-                          "mean_ie": round(_ie(yy.mean()), 1), "level": level, "dois": dois})
+        mine = m & ref.own
+        dois = [x for x in pd.unique(ref.doi[m & ~ref.own]) if x and x != "nan"][:3]
+        a = {"smiles": str(ref.keys[s]), "name": next((n for n in ref.name[m] if n and n != "nan"), ""),
+             "similarity": round(float(sims[s]), 3), "values": int(m.sum()),
+             "papers": int(len(np.unique(ref.paper[m]))), "mean_ip": round(float(yy.mean()), 3),
+             "min_ip": round(float(yy.min()), 3), "max_ip": round(float(yy.max()), 3),
+             "mean_ie": round(_ie(yy.mean()), 1), "level": level, "dois": dois}
+        if mine.any():                         # the user's own samples among these values: their batches, no DOI
+            a["own_values"] = int(mine.sum())
+            a["batches"] = [str(x) for x in pd.unique(ref.own_label[mine])][:3]
+        analogues.append(a)
     return out, analogues
 
 
@@ -738,7 +759,7 @@ def format_record(rec: dict) -> str:
         for a in rec["analogues"][:5]:
             lines.append(f"  {a['similarity']:.2f}  {a['smiles']}  {a['name'][:40]}  {a['values']} values, "
                          f"{a['papers']} papers, IP {a['mean_ip']:.2f} ({a['min_ip']:.2f} to {a['max_ip']:.2f}), "
-                         f"{a['level']}; {', '.join(a['dois'])}")
+                         f"{a['level']}; {', '.join(a['dois'] + [f'your sample ({b})' for b in a.get('batches', [])])}")
     return "\n".join(lines)
 
 

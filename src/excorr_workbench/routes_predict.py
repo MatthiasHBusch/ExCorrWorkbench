@@ -5,7 +5,7 @@ import threading
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import files, materials, prediction
+from . import files, materials, prediction, training
 from .data import Dataset
 from .deps import dataset
 
@@ -68,6 +68,27 @@ def status(svc: prediction.Service = Depends(service)):
 @router.post("/prepare")
 def prepare(q: Prepare, svc: prediction.Service = Depends(service)):
     return svc.prepare(_models(q.models))
+
+
+class Training(BaseModel):
+    use_own: bool | None = None
+    own_factor: float | None = None
+
+
+@router.post("/training")
+def set_training(q: Training, svc: prediction.Service = Depends(service)):
+    """Change the training-set settings (use my samples, their weight; training.py) and refit in the background;
+    the ready models answer until the new ones are ready. Returns the status (its `training` part)."""
+    if svc.spec is not None:
+        raise HTTPException(409, "This service uses a fixed training set.")
+    try:
+        training.save_settings(use_own=q.use_own, own_factor=q.own_factor)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except OSError as e:
+        raise HTTPException(500, f"The settings cannot be saved: {e}") from None
+    svc.training_changed()                           # refits what was prepared before, in the background
+    return svc.status()
 
 
 @router.get("/options")
