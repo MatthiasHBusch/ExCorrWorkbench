@@ -5,16 +5,32 @@ network. The functions take and return plain Python and pandas objects, so that 
 own samples, campaigns, agent tools) can call them without a web request; routes_own.py only wraps them.
 
 Reading a file
-    read_table(path, sheet=None) -> Table      CSV (comma, semicolon or tab; UTF-8, else Windows-1252), .tsv, .txt,
-                                               Excel (.xlsx, .xlsm; one sheet, Table.sheets lists them) and .parquet.
-                                               Every cell as text, the column names as in the file (duplicates and
-                                               empty names kept: columns are addressed by position). At most
-                                               MAX_BYTES (50 MB), MAX_ROWS (20,000 rows) and MAX_COLUMNS (500 columns)
+    read_table(path, sheet=None, header_row=None) -> Table
+                                               CSV (comma, semicolon or tab; by its byte order mark UTF-8 or UTF-16,
+                                               UTF-16 without one, else UTF-8, else Windows-1252), .tsv, .txt, Excel
+                                               (.xlsx, .xlsm; one sheet, the first visible by default, Table.sheets
+                                               lists them) and .parquet. The column names come from the first row
+                                               with at least two filled cells and a row below it (a title above is
+                                               skipped), or from the row header_row of the file (Table.header_row says
+                                               which). Every cell as text, the column names as in the file
+                                               (duplicates and empty names kept: columns are addressed by position).
+                                               At most MAX_BYTES (50 MB), MAX_ROWS (20,000 rows) and MAX_COLUMNS (500)
 Assigning columns
     TARGETS, target_list()                     the columns of ExCorr 2.0 a measurement can fill, with a description
     propose(table, release=None) -> dict       the automatic assignment: per column "name" (the header names the
                                                column), "guess" (a similar header or the content) or none, each with
-                                               its reason in words; one target per column and one column per target
+                                               its reason in words; one target per column and one column per target.
+                                               A unit in the header decides before the words ("Inhibitor (mM)" is a
+                                               concentration, "Conc. HCl (M)" the medium strength); a unit not
+                                               understood for the target makes the match a guess. Temperatures in K
+                                               or °F and times in min, s, d or weeks are converted (TEMP_UNITS,
+                                               TIME_UNITS); the check lists every conversion. Two or more columns
+                                               with a value of one method each ("IE EIS (%)", "IE WL (%)") are not
+                                               assigned: one row holds one value
+Numbers
+    "92,5" is read as 92.5; "1,000" (1 to 3 digits, a comma, three digits) is ambiguous and read as the other values
+    of its column read (a decimal comma or a decimal point elsewhere; else the other numbers of the file; else a
+    decimal comma); the check lists such values with their rows
 Checking and adding
     check(table, mapping, release=None, own_rows=None) -> dict    dry run of an import: what would be added, what
                                                not and why, columns discarded, messages of the harmonisation,
@@ -30,9 +46,15 @@ The store (folder store_dir() = config.data_dir() / "own")
     batches.json      {"format": 1, "batches": [{id, label, file, sheet, added_at, rows, rows_in_file, mapping,
                       columns, skipped}]}: one entry per import
     samples() -> frame, batches() -> list, rows(batch=None, offset=0, limit=100) -> dict, remove_batch(id) -> int,
-    export(path) -> path (CSV or Excel, ExCorr 2.0 column names, with the spreadsheet formula guard)
-Written atomically (a temporary file renamed) under a lock; a missing file reads as empty, a damaged one reads as
-empty too and is kept as samples.damaged-<time>.parquet (batches.damaged-<time>.json) before the next write.
+    export(path) -> path (to exactly that path, .csv or .xlsx, other endings refused; ExCorr 2.0 column names, with
+    the spreadsheet formula guard)
+Written atomically (a temporary file renamed) under a lock; a missing file reads as empty. A file that cannot be
+read at the moment (another program holds it) is read again READ_TRIES times, then StoreUnavailable (an OSError; the
+routes answer 503 "cannot be read at the moment: nothing was changed"): it is never taken for empty. Only a file
+that reads but does not parse is damaged: it reads as empty and is kept as samples.damaged-<time>.parquet
+(batches.damaged-<time>.json) before the next write; entries of batches.json that cannot be used are kept in such a
+copy before a write drops them. state()["kept"] lists the copies, and the page says so.
+Tables in memory (Tables): at most 4 tables and CACHE_CELLS (5 million) cells together, the newest always kept.
 
 DUPLICATE RULE (dup_keys, one place): two rows describe the same experiment when they agree in
     the compound (inchikey_skeleton: first InChIKey block of the largest fragment, as the release's column; for a
@@ -43,6 +65,9 @@ where numbers count as equal after rounding to 3 significant figures, texts are 
 missing on both sides counts as equal. With the same value (IE within IE_TOLERANCE = 0.5 percentage points) the row
 is a duplicate; with another value it is a repeat under the same conditions (a new measurement: reported, added).
 Checked inside the file (against earlier rows), against the own store and against every row of the loaded release.
+Known limit: a structure without an InChIKey (some metal complexes written with dative bonds) is compared by its
+canonical SMILES, which can differ from the release's spelling of the same complex: such a row is then not found as
+a duplicate of its release row.
 """
 import csv
 import datetime
@@ -78,6 +103,9 @@ SIG = 3                      # significant figures of numbers in the duplicate k
 LIST_CAP = 20                # row numbers listed per reason
 EXAMPLES = 10                # examples per kind of duplicate
 SUFFIXES = (".csv", ".tsv", ".txt", ".xlsx", ".xlsm", ".parquet")
+HEADER_SEARCH = 20           # rows (not empty) searched for the row with the column names
+CACHE_CELLS = 5_000_000      # cells of the tables kept in memory for the page together (Tables; the newest is kept)
+READ_TRIES, READ_WAIT = 5, 0.1   # a store file another program holds: read again after 0.1, 0.2, ... s
 
 # (key, label, group, description): the columns of ExCorr 2.0 a measurement can fill (the release spells the
 # temperature column Temperatue_Celsius; the page shows the label)
@@ -162,11 +190,32 @@ ALIASES = {
     "other_condition": ["other condition", "other conditions", "notes", "note", "remarks", "remark", "comment",
                         "comments", "bemerkung", "bemerkungen", "conditions", "kommentar"],
 }
-TIME_UNITS = {"h": 1.0, "hr": 1.0, "hrs": 1.0, "hour": 1.0, "hours": 1.0, "std": 1.0, "stunden": 1.0,
-              "min": 1 / 60, "mins": 1 / 60, "minutes": 1 / 60, "s": 1 / 3600, "sec": 1 / 3600,
-              "d": 24.0, "day": 24.0, "days": 24.0, "tag": 24.0, "tage": 24.0}
-TEMP_UNITS = {"c": "C", "°c": "C", "degc": "C", "celsius": "C", "oc": "C", "k": "K", "kelvin": "K", "f": "F",
-              "°f": "F"}
+# units of a header, as _ukey writes them (lower case, no blanks, no dot at the end: "min." -> "min")
+TIME_UNITS = {"h": 1.0, "hr": 1.0, "hrs": 1.0, "hour": 1.0, "hours": 1.0, "std": 1.0, "stunde": 1.0, "stunden": 1.0,
+              "min": 1 / 60, "mins": 1 / 60, "minute": 1 / 60, "minutes": 1 / 60, "minuten": 1 / 60,
+              "s": 1 / 3600, "sec": 1 / 3600, "secs": 1 / 3600, "second": 1 / 3600, "seconds": 1 / 3600,
+              "sekunden": 1 / 3600,
+              "d": 24.0, "day": 24.0, "days": 24.0, "tag": 24.0, "tage": 24.0,
+              "w": 168.0, "wk": 168.0, "wks": 168.0, "week": 168.0, "weeks": 168.0, "woche": 168.0, "wochen": 168.0}
+TEMP_UNITS = {"c": "C", "°c": "C", "degc": "C", "deg.c": "C", "celsius": "C", "oc": "C",
+              "k": "K", "°k": "K", "degk": "K", "kelvin": "K",
+              "f": "F", "°f": "F", "degf": "F", "deg.f": "F", "fahrenheit": "F"}
+PERCENT_UNITS = {"%", "pct", "percent", "prozent"}
+MOLAR_UNITS = {"m", "mol/l", "mol/dm3", "mol/dm³", "moll-1", "mol·l-1", "mol.l-1", "moldm-3", "mol/liter"}
+MILLIMOLAR_UNITS = {"mm", "mmol/l", "mmol/dm3", "mmoll-1", "mmol·l-1", "mmol.l-1"}
+# columns of text: a unit of measurement in their header means the header is not about them ("Measurement (%)")
+TEXT_TARGETS = {"isomeric_SMILES", "IUPAC", "CAS", "BaseMaterial", "Alloy", "AggressiveComponent", "medium_family",
+                "Method", "DOI", "locator", "other_condition", "conc_unit"}
+NUMERIC_TARGETS = ("IE", "Temperatue_Celsius", "duration_h", "pH", "medium_conc_M", "conc_mM", "conc_value", "Year")
+# words of a header about the strength of the medium ("Conc. HCl (M)", "concentration of NaCl", "acid concentration")
+CONC_WORDS = {"c", "conc", "concentration", "konz", "konzentration", "strength", "molarity", "molarität"}
+FILLER_WORDS = {"of", "the", "in", "der", "des", "von", "the"}
+MEDIUM_WORDS = {"acid", "säure", "saure", "electrolyte", "elektrolyt", "medium", "media", "salt", "solution",
+                "lösung", "losung", "brine"}
+# words of a header that name a method ("IE EIS (%)", "IE WL (%)"): several such value columns are not assigned
+METHOD_WORDS = {"eis", "pdp", "wl", "lpr", "efm", "tafel", "impedance", "polarization", "polarisation", "gravimetric",
+                "gasometric", "weight loss", "mass loss", "hydrogen evolution", "potentiodynamic", "weightloss"}
+VALUE_WORDS = re.compile(r"eff|^ie\b|\bie\b|η|\beta\b|inhib|wirk|schutz|protect")
 DOI_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/\S+$", re.I)
 CAS_RE = re.compile(r"^\d{2,7}-\d{2}-\d$")
 SMILES_CHARS = re.compile(r"^[A-Za-z0-9@+\-\[\]()=#$/\\%.:*~]+$")
@@ -177,13 +226,15 @@ _LOCK = threading.RLock()
 class Table:
     """A table as read from a file: `columns` the names as in the file (text; may repeat or be empty), `frame` the
     cells as text with the column positions 0..n-1 as its columns, `lines` the row number of each data row in the
-    file (the header is row 1 of a CSV file; Excel: the sheet's row number)."""
+    file (CSV: the line where the row starts; Excel: the sheet's row number), `header_row` the row of the file the
+    column names were taken from (None for parquet)."""
 
-    def __init__(self, columns, frame: pd.DataFrame, lines, file="", sheet=None, sheets=()):
+    def __init__(self, columns, frame: pd.DataFrame, lines, file="", sheet=None, sheets=(), header_row=None):
         self.columns = [str(c) for c in columns]
         self.frame = frame
         self.lines = [int(x) for x in lines]
         self.file, self.sheet, self.sheets = file, sheet, list(sheets)
+        self.header_row = header_row
 
     def __len__(self):
         return len(self.frame)
@@ -219,24 +270,41 @@ def _cell(v) -> str:
     return s[:MAX_CELL]
 
 
-def _build(raw_rows, file, sheet=None, sheets=()) -> Table:
-    """Table from rows of cells (lists) with their row numbers: the first row that is not empty is the header;
-    empty rows are dropped, short rows padded; columns without a name and without any value are dropped."""
-    header, body, lines = None, [], []
+def _header_index(filled) -> int:
+    """Position (among the rows that are not empty) of the row with the column names: the first row in which at
+    least two cells are filled and below which another row follows (so a title in one merged cell above the table
+    is skipped); the first row when no row of the first HEADER_SEARCH is like that (a table of one column)."""
+    for i in range(min(len(filled) - 1, HEADER_SEARCH)):
+        if sum(1 for c in filled[i][1] if c) >= 2:
+            return i
+    return 0
+
+
+def _build(raw_rows, file, sheet=None, sheets=(), header_row=None, numbered=True) -> Table:
+    """Table from rows of cells (lists) with their row numbers. The header is the row header_row of the file when
+    given, else found by _header_index; rows above it are not read, empty rows are dropped, short rows padded;
+    columns without a name and without any value are dropped. numbered=False (parquet): the header is no row."""
+    filled, seen = [], set()
     for line, cells in raw_rows:
+        seen.add(line)
         cells = [_cell(c) for c in cells]
-        if not any(cells):
-            continue
-        if header is None:
-            header = cells
-            continue
-        body.append(cells)
-        lines.append(line)
-        if len(body) > MAX_ROWS:
-            raise ValueError(f"The table has more than {MAX_ROWS:,} rows; at most {MAX_ROWS:,} are read at once. "
-                             "Split it into several files.")
-    if header is None:
+        if any(cells):
+            filled.append((line, cells))
+    if not filled:
         raise ValueError("The file holds no table (it is empty).")
+    if header_row is not None and numbered:
+        at = next((i for i, (line, _) in enumerate(filled) if line == header_row), None)
+        if at is None:
+            raise ValueError(f"Row {header_row} of the file is empty: give the row with the column names."
+                             if header_row in seen else f"The file has no row {header_row} with values.")
+    else:
+        at = _header_index(filled) if numbered else 0
+    header = filled[at][1]
+    body = [c for _, c in filled[at + 1:]]
+    lines = [line for line, _ in filled[at + 1:]]
+    if len(body) > MAX_ROWS:
+        raise ValueError(f"The table has more than {MAX_ROWS:,} rows; at most {MAX_ROWS:,} are read at once. "
+                         "Split it into several files.")
     width = max([len(header)] + [len(r) for r in body])
     if width > MAX_COLUMNS:
         raise ValueError(f"The table has {width:,} columns; at most {MAX_COLUMNS} are read.")
@@ -247,24 +315,69 @@ def _build(raw_rows, file, sheet=None, sheets=()) -> Table:
     frame = pd.DataFrame([[r[j] for j in keep] for r in body], columns=range(len(keep)), dtype=object)
     if not len(keep):
         raise ValueError("The file holds no table (no column has a name or a value).")
-    return Table(header, frame, lines, file=file, sheet=sheet, sheets=sheets)
+    return Table(header, frame, lines, file=file, sheet=sheet, sheets=sheets,
+                 header_row=filled[at][0] if numbered else None)
+
+
+def _decode(raw: bytes) -> str:
+    """The text of a file: by its byte order mark (UTF-8, UTF-16 LE or BE), as UTF-16 when it holds NUL bytes (Excel's
+    "Unicode Text" without a mark), else UTF-8, else Windows-1252 (CSV saved by a German Excel: "°C", "µM")."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw[3:].decode("utf-8")
+        except UnicodeDecodeError:
+            return raw[3:].decode("cp1252", errors="replace")
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    head = raw[:4096]
+    if b"\x00" in head:
+        odd, even = head[1::2].count(0), head[0::2].count(0)        # "A\0" (LE): the NULs at odd positions
+        enc = "utf-16-le" if odd >= even else "utf-16-be"
+        return raw[:len(raw) - len(raw) % 2].decode(enc, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
 
 
 def _delimiter(text: str, suffix: str) -> str:
+    """The delimiter that splits most of the first lines into the same number (2 or more) of fields; a title line
+    above the table does not decide it. Ties: csv.Sniffer's choice, then ";", tab, ","."""
     if suffix == ".tsv":
         return "\t"
     try:
-        return csv.Sniffer().sniff(text[:20000], delimiters=",;\t").delimiter
+        sniffed = csv.Sniffer().sniff(text[:20000], delimiters=",;\t").delimiter
     except csv.Error:
-        first = next((x for x in text.splitlines() if x.strip()), "")
-        counts = {d: first.count(d) for d in (";", "\t", ",")}
-        best = max(counts, key=lambda d: counts[d])
-        return best if counts[best] else ","
+        sniffed = None
+    lines = [x for x in text[:200000].splitlines() if x.strip()][:60]
+    order = ([sniffed] if sniffed else []) + [d for d in (";", "\t", ",") if d != sniffed]
+    best, best_score = None, 0
+    for d in order:
+        widths = []
+        for x in lines:
+            try:
+                widths.append(len(next(csv.reader([x], delimiter=d))))
+            except (csv.Error, StopIteration):
+                widths.append(0)
+        many = [w for w in widths if w >= 2]
+        score = max((many.count(w) for w in set(many)), default=0)
+        if score > best_score:
+            best, best_score = d, score
+    return best or sniffed or ","
 
 
-def read_table(path, sheet: str | None = None) -> Table:
-    """The table of a file (see the module docstring); ValueError with the reason in words."""
-    from .prediction import _text
+def read_table(path, sheet: str | None = None, header_row: int | None = None) -> Table:
+    """The table of a file (see the module docstring); ValueError with the reason in words. header_row: the row of
+    the file (1-based) with the column names; None finds it (_header_index)."""
+    if header_row is not None:
+        try:
+            header_row = int(header_row)
+        except (TypeError, ValueError):
+            raise ValueError("The row with the column names must be a whole number.") from None
+        if header_row < 1:
+            raise ValueError("The row with the column names must be 1 or more.")
     p = pathlib.Path(str(path).strip().strip('"'))
     if not p.is_file():
         raise ValueError(f"There is no file {p}.")
@@ -279,32 +392,39 @@ def read_table(path, sheet: str | None = None) -> Table:
         raise ValueError(f"The file has {size / 1e6:,.1f} MB; at most {MAX_BYTES // (1024 * 1024)} MB are read. "
                          "Split it into several files.")
     if suffix in (".xlsx", ".xlsm"):
-        return _read_excel(p, sheet)
+        return _read_excel(p, sheet, header_row)
     if suffix == ".parquet":
         df = pd.read_parquet(p)
         if len(df) > MAX_ROWS:
             raise ValueError(f"The table has {len(df):,} rows; at most {MAX_ROWS:,} are read at once.")
         rows = [(0, list(df.columns))] + [(i + 2, list(r)) for i, r in enumerate(df.itertuples(index=False))]
-        return _build(rows, p.name)
-    text = _text(p)
+        return _build(rows, p.name, numbered=False)
+    text = _decode(p.read_bytes())
     if not text.strip():
         raise ValueError("The file holds no table (it is empty).")
     reader = csv.reader(io.StringIO(text), delimiter=_delimiter(text, suffix))
     rows, filled, line = [], 0, 1
+    stop = _read_limit(header_row)
     try:
         for cells in reader:
             rows.append((line, cells))                  # the row number where the row starts
             line = reader.line_num + 1
             if any(x.strip() for x in cells):
                 filled += 1
-                if filled > MAX_ROWS + 1:               # _build says so
+                if filled > stop:                       # _build says so
                     break
     except csv.Error as e:
         raise ValueError(f"The file cannot be read as a table ({e}).") from None
-    return _build(rows, p.name)
+    return _build(rows, p.name, header_row=header_row)
 
 
-def _read_excel(p: pathlib.Path, sheet) -> Table:
+def _read_limit(header_row) -> int:
+    """Rows that are not empty read at most: enough for the rows above the header, the header and one row more
+    than MAX_ROWS (so that _build can say the table is too long)."""
+    return MAX_ROWS + 2 + max(HEADER_SEARCH, header_row or 0)
+
+
+def _read_excel(p: pathlib.Path, sheet, header_row=None) -> Table:
     try:
         import openpyxl
     except ImportError:                                   # pragma: no cover - a dependency of the workbench
@@ -317,18 +437,19 @@ def _read_excel(p: pathlib.Path, sheet) -> Table:
         names = list(wb.sheetnames)
         if not names:
             raise ValueError("The Excel file has no sheet.")
-        name = sheet if sheet else names[0]
+        visible = [w.title for w in wb.worksheets if getattr(w, "sheet_state", "visible") == "visible"]
+        name = sheet if sheet else (visible or names)[0]          # a hidden sheet is not the default
         if name not in names:
             raise ValueError(f"The Excel file has no sheet {name!r}; it has {', '.join(names)}.")
         ws = wb[name]
-        rows, filled = [], 0
+        rows, filled, stop = [], 0, _read_limit(header_row)
         for k, values in enumerate(ws.iter_rows(values_only=True), start=1):
             rows.append((k, list(values)))
             if any(v is not None and str(v).strip() for v in values):
                 filled += 1
-                if filled > MAX_ROWS + 1:
+                if filled > stop:
                     break
-        return _build(rows, p.name, sheet=name, sheets=names)
+        return _build(rows, p.name, sheet=name, sheets=names, header_row=header_row)
     finally:
         wb.close()
 
@@ -346,7 +467,27 @@ def _norm(s) -> str:
 
 
 def _ukey(unit: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(unit)).lower()).replace("º", "°").replace("μ", "µ")
+    k = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(unit)).lower()).replace("º", "°").replace("μ", "µ")
+    return k.rstrip(".") if len(k) > 1 else k
+
+
+def _unit_kind(unit: str) -> str:
+    """What a unit of a header measures: "" (none), "time", "temp", "percent", "mM", "molar", "conc" (another
+    concentration unit: ppm, mg/L, wt%) or "unknown"."""
+    k = _ukey(unit)
+    if not k:
+        return ""
+    if k in TIME_UNITS:
+        return "time"
+    if k in TEMP_UNITS:
+        return "temp"
+    if k in PERCENT_UNITS:
+        return "percent"
+    if k in MILLIMOLAR_UNITS:
+        return "mM"
+    if k in MOLAR_UNITS:
+        return "molar"
+    return "conc" if _known_unit(unit) else "unknown"
 
 
 def _known_unit(u: str) -> bool:
@@ -387,61 +528,130 @@ for _t, _names in ALIASES.items():
 _KEY_OF = {_norm(k): k for k in TARGET_KEYS}
 
 
-def _resolve(alias_target: str, unit: str) -> tuple[str | None, str]:
-    """The target an alias group means with this header unit, and a note on the unit."""
+def _not_understood(unit: str, what: str) -> str:
+    return f"the unit {unit!r} in the header is not understood ({what})"
+
+
+def _resolve(alias_target: str, unit: str) -> tuple[str | None, str, bool]:
+    """(target, note, sure) of an alias group with this header unit: the unit decides before the name ("Inhibitor
+    (mM)" is a concentration, "Measurement (%)" no method); sure is False when the unit is not understood for the
+    target (then the assignment is at most a guess, the note says why). target None: the header is not about it."""
+    k = _unit_kind(unit)
     u = _ukey(unit)
-    if alias_target == "CONC":
-        if u in ("mm", "mmol/l", "mmol/dm3", "mmoll-1"):
-            return "conc_mM", "unit mM in the header"
-        if u and _known_unit(unit) and u not in TIME_UNITS and u not in TEMP_UNITS:
-            return "conc_value", f"unit {unit} in the header (used when no unit column is assigned)"
-        return "conc_value", (f"unit {unit!r} in the header not known" if u else "")
     if alias_target == "T":
-        if u in TIME_UNITS:
-            return "duration_h", f"unit {unit} in the header"
-        if u in TEMP_UNITS:
-            return "Temperatue_Celsius", f"unit {unit} in the header"
-        return None, ""
-    if alias_target == "duration_h" and u and u not in TIME_UNITS:
-        return "duration_h", f"unit {unit!r} in the header not known: values are read in hours"
-    if alias_target == "duration_h" and u and TIME_UNITS[u] != 1.0:
-        return "duration_h", f"unit {unit} in the header: converted to hours"
-    if alias_target == "Temperatue_Celsius" and u and TEMP_UNITS.get(u, "C") != "C":
-        return "Temperatue_Celsius", f"unit {unit} in the header: converted to °C"
-    return alias_target, ""
+        if k == "time":
+            return _resolve("duration_h", unit)
+        if k == "temp":
+            return _resolve("Temperatue_Celsius", unit)
+        if not k:
+            return None, "", False
+        return "Temperatue_Celsius", _not_understood(unit, "a temperature is read in °C"), False
+    if alias_target in ("CONC", "conc_mM"):
+        if k == "mM":
+            return "conc_mM", "unit mM in the header", True
+        if k in ("molar", "conc", "percent"):
+            return "conc_value", f"unit {unit} in the header (used when no unit column is assigned)", True
+        if not k:
+            return ("conc_value" if alias_target == "CONC" else "conc_mM"), "", True
+        return "conc_value", _not_understood(unit, "for a concentration"), False
+    if alias_target == "duration_h":
+        if not k:
+            return alias_target, "", True
+        if k == "time":
+            note = "" if TIME_UNITS[u] == 1.0 else f"unit {unit} in the header: converted to hours"
+            return alias_target, note, True
+        return alias_target, _not_understood(unit, "a time is read in hours"), False
+    if alias_target == "Temperatue_Celsius":
+        if not k:
+            return alias_target, "", True
+        if k == "temp":
+            return alias_target, ("" if TEMP_UNITS[u] == "C" else f"unit {unit} in the header: converted to °C"), True
+        return alias_target, _not_understood(unit, "a temperature is read in °C"), False
+    if alias_target == "IE":
+        if not k or k == "percent":
+            return alias_target, "", True
+        return alias_target, _not_understood(unit, "IE is read in percent"), False
+    if alias_target == "medium_conc_M":
+        if not k or k == "molar":
+            return alias_target, "", True
+        return alias_target, (f"the medium strength is read in M; the unit {unit!r} in the header is not a molarity "
+                              "(convert the values to M in the file, or assign the medium as printed)"), False
+    if alias_target in TEXT_TARGETS and k and k != "unknown":
+        if alias_target == "IUPAC" and k in ("mM", "molar", "conc"):         # "Inhibitor (mM)": its concentration
+            t, _, sure = _resolve("CONC", unit)
+            return t, f"the header names the inhibitor with the concentration unit {unit}", sure
+        if alias_target in ("AggressiveComponent", "medium_family") and k in ("molar", "mM", "conc", "percent"):
+            t, note, sure = _resolve("medium_conc_M", unit)                  # "Medium (M)": its strength
+            return t, note or f"the header names the medium with the unit {unit}: its strength", sure
+        return None, "", False                                               # "Measurement (%)": no method
+    return alias_target, "", True
+
+
+def _medium_strength(base: str) -> bool:
+    """Whether a header (normalised) speaks of the concentration of a medium or an electrolyte: a word for a
+    concentration and, besides it, only words for a medium or the name of one (HCl, NaCl, H2SO4)."""
+    from .modeling.paper import harmonize
+    words = base.split()
+    if not any(w in CONC_WORDS for w in words):
+        return False
+    rest = [w for w in words if w not in CONC_WORDS and w not in FILLER_WORDS]
+    if not rest:
+        return False
+    if all(w in MEDIUM_WORDS for w in rest):
+        return True
+    return harmonize.medium_parse(" ".join(rest))[0] not in ("", "other")
+
+
+def _medium_named(text: str) -> bool:
+    from .modeling.paper import harmonize
+    return harmonize.medium_parse(_norm(text))[0] not in ("", "other")
 
 
 def _name_candidates(h) -> list[tuple]:
     """(target, score, reason) from the header alone."""
     base, unit = split_header(h)
+    if unit and _unit_kind(unit) == "unknown" and _medium_named(unit):     # "c(H2SO4)": a medium, not a unit
+        base, unit = _norm(f"{base} {unit}"), ""
     if not base:
         return []
     shown = str(h).strip()
     out = []
+    note_of = lambda n: f"; {n}" if n else ""                             # noqa: E731
     if base in _KEY_OF:
         t = _KEY_OF[base]
-        t2, note = _resolve(t, unit)
-        out.append((t2 or t, 101, f"the header {shown!r} is the ExCorr 2.0 column {t}" + (f"; {note}" if note else "")))
-        return out
-    if base in _ALIAS_OF:
-        t, note = _resolve(_ALIAS_OF[base], unit)
-        if t is not None:
-            out.append((t, 100, f"the header {shown!r} is a usual name for {LABELS[t]}" + (f"; {note}" if note else "")))
+        t2, note, sure = _resolve(t, unit)
+        if t2 is not None:
+            out.append((t2, 101 if sure else GUESS,
+                        f"the header {shown!r} is the ExCorr 2.0 column {t}{note_of(note)}"))
             return out
-        if _ALIAS_OF[base] == "T":            # "T" without a unit: most often the temperature
+    if base in _ALIAS_OF:
+        t, note, sure = _resolve(_ALIAS_OF[base], unit)
+        if t is not None:
+            out.append((t, 100 if sure else GUESS,
+                        f"the header {shown!r} is a usual name for {LABELS[t]}{note_of(note)}"))
+            return out
+        if _ALIAS_OF[base] == "T" and not unit:   # "T" without a unit: most often the temperature
             out.append(("Temperatue_Celsius", 80, f"the header {shown!r} is most often the temperature"))
             return out
+    if _medium_strength(base):                    # "Conc. HCl (M)": the strength of the medium, not the inhibitor's
+        t, note, sure = _resolve("medium_conc_M", unit)
+        if t is not None:
+            sure = sure and _unit_kind(unit) == "molar"
+            why = f"the header {shown!r} names the concentration of the medium"
+            if not unit:
+                note = "no unit in the header: the medium strength is read in M"
+            out.append((t, 100 if sure else GUESS, why + note_of(note)))
+        return out
     words = f" {base} "
     best = {}
     for alias, t in _ALIAS_OF.items():
         if len(alias) >= 4 and f" {alias} " in words:
-            t2, note = _resolve(t, unit)
+            t2, note, _ = _resolve(t, unit)
             if t2 is None:
                 continue
             score = 70 + min(len(alias), 20) / 4
             if score > best.get(t2, (0,))[0]:
-                best[t2] = (score, f"the header {shown!r} contains {alias!r}, a name for {LABELS[t2]}"
-                            + (f"; {note}" if note else ""))
+                best[t2] = (score, f"the header {shown!r} contains {alias!r}, a name for {LABELS[t2]}{note_of(note)}")
     for t, (score, why) in best.items():
         out.append((t, score, why))
     if not out:
@@ -449,12 +659,29 @@ def _name_candidates(h) -> list[tuple]:
         close = difflib.get_close_matches(base, names, n=1, cutoff=0.8)
         if close:
             t = _KEY_OF.get(close[0]) or _ALIAS_OF[close[0]]
-            t2, note = _resolve(t, unit)
+            t2, note, _ = _resolve(t, unit)
             if t2 is not None:
                 ratio = difflib.SequenceMatcher(None, base, close[0]).ratio()
                 out.append((t2, 60 + 10 * ratio, f"the header {shown!r} is similar to {close[0]!r}, a name for "
-                                                 f"{LABELS[t2]}"))
+                                                 f"{LABELS[t2]}{note_of(note)}"))
     return out
+
+
+GUESS = 75                   # score of a header match the unit makes uncertain (a guess, yellow on the page)
+
+
+def _method_value(header) -> bool:
+    """Whether a header names a value of one method ("IE EIS (%)", "IE WL (%)", "η (PDP)")."""
+    base, unit = split_header(header)
+    text = f" {_norm(f'{base} {unit}')} "
+    return bool(VALUE_WORDS.search(base)) and any(f" {w} " in text for w in METHOD_WORDS)
+
+
+def value_columns(table: Table) -> list[int]:
+    """The columns that each hold the value of one method; two or more are not assigned automatically (one row of
+    ExCorr 2.0 holds one value: the file is imported once per method)."""
+    cols = [j for j, h in enumerate(table.columns) if _method_value(h)]
+    return cols if len(cols) >= 2 else []
 
 
 def _num(s: str):
@@ -561,6 +788,7 @@ def propose(table: Table, release: pd.DataFrame | None = None) -> dict:
     better candidate wins, the other column stays unassigned for that target)."""
     from .modeling import predict
     voc = predict.vocabulary(release) if release is not None else None
+    several = value_columns(table)
     cands = []
     for j, h in enumerate(table.columns):
         named = _name_candidates(h)
@@ -569,6 +797,8 @@ def propose(table: Table, release: pd.DataFrame | None = None) -> dict:
         if any(t == "isomeric_SMILES" and s >= 90 for t, s, _ in content):     # names are no SMILES
             named = [c for c in named if c[0] != "IUPAC"]
         for t, s, why in named + content:
+            if j in several and t in ("IE", "Method"):                         # one value per row: the user picks
+                continue
             cands.append((-s, j, TARGET_KEYS.index(t), t, why))
     cands.sort()
     mapping, cols = {}, {}
@@ -580,6 +810,9 @@ def propose(table: Table, release: pd.DataFrame | None = None) -> dict:
     out = []
     for j, h in enumerate(table.columns):
         t, how, why = cols.get(j, (None, None, ""))
+        if not why and j in several:
+            why = (f"one of {len(several)} columns with a value of one method each: one row holds one value, so "
+                   "assign one of them (and import the file once per method)")
         out.append({"index": j, "name": h, "target": t, "how": how,
                     "reason": why or "no column of ExCorr 2.0 found for this header or these values"})
     return {"columns": out, "mapping": mapping}
@@ -627,19 +860,141 @@ def harmonise(items: list[dict], rows: pd.DataFrame | None = None) -> tuple[pd.D
 
 
 def _convert(values: pd.Series, target: str, header: str) -> tuple[pd.Series, str]:
-    """Values of a temperature or time column converted by the unit in its header (K, °F; min, s, d), and a note."""
+    """Values of a temperature or time column converted by the unit in its header (K, °F; min, s, d, weeks), and a
+    note that lists the conversions ("time (h): ... 60 min read as 1 h (20 rows)")."""
     unit = split_header(header)[1]
     u = _ukey(unit)
     if target == "Temperatue_Celsius" and TEMP_UNITS.get(u, "C") != "C":
         f = (lambda x: x - 273.15) if TEMP_UNITS[u] == "K" else (lambda x: (x - 32) * 5 / 9)
-    elif target == "duration_h" and u in TIME_UNITS and TIME_UNITS[u] != 1.0:
+        to = "°C"
+    elif target == "duration_h" and TIME_UNITS.get(u, 1.0) != 1.0:
         factor = TIME_UNITS[u]
         f = lambda x: x * factor                                          # noqa: E731
+        to = "h"
     else:
         return values, ""
-    conv = values.map(lambda v: (lambda x: v if x is None else f"{f(x):.6g}")(_num(v)) if v else v)
-    return conv, (f"{LABELS[target]}: the column {header!r} is in {unit}; values converted to "
-                  f"{'°C' if target == 'Temperatue_Celsius' else 'hours'}")
+    done: dict = {}
+
+    def one(v):
+        x = _num(v) if v else None
+        if x is None:
+            return v
+        y = f"{f(x):.6g}"
+        d = done.setdefault(v, [y, 0])
+        d[1] += 1
+        return y
+    conv = values.map(one)
+    if not done:
+        return conv, ""
+    top = sorted(done.items(), key=lambda kv: -kv[1][1])
+    parts = [f"{v} {unit} read as {y} {to} ({n} row{'s' if n != 1 else ''})" for v, (y, n) in top[:5]]
+    more = len(top) - 5
+    return conv, (f"{LABELS[target]}: the header {header!r} gives the unit {unit}, converted to "
+                  f"{'°C' if to == '°C' else 'hours'}: " + ", ".join(parts) +
+                  (f" and {more} other value{'s' if more != 1 else ''}" if more > 0 else ""))
+
+
+# a number at the start of a cell: sign, digits with "," or "." between them, the rest (a unit, %)
+_NUMTOK = re.compile(r"^(\s*[-+−]?)(\d+(?:[.,]\d+)*)(.*)$", re.S)
+
+
+def _numtok(v: str):
+    """(kind, sign, number, rest) of a cell that starts with a number, or None. kind: "plain" (digits only),
+    "point" (one decimal point), "comma" (decimal comma, not three digits after it), "ambiguous" (1 to 3 digits, a
+    comma, exactly three digits: "1,000", "12,500"), "thousands" ("1,000.5", "1,000,000"), "grouped_comma"
+    ("1.000,5")."""
+    m = _NUMTOK.match(v) if v else None
+    if not m:
+        return None
+    sign, tok, rest = m.groups()
+    if "," not in tok:
+        dots = tok.count(".")
+        kind = "plain" if not dots else "point" if dots == 1 else None
+    elif re.fullmatch(r"[1-9]\d{0,2},\d{3}", tok):
+        kind = "ambiguous"
+    elif re.fullmatch(r"\d+,\d+", tok):
+        kind = "comma"
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", tok):
+        kind = "thousands"
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d+", tok):
+        kind = "grouped_comma"
+    else:
+        kind = None
+    return None if kind is None else (kind, sign, tok, rest)
+
+
+def _rewrite(tokv, decimal_comma: bool) -> str:
+    kind, sign, tok, rest = tokv
+    if kind == "comma" or (kind == "ambiguous" and decimal_comma):
+        tok = tok.replace(",", ".")
+    elif kind in ("thousands", "ambiguous"):
+        tok = tok.replace(",", "")
+    elif kind == "grouped_comma":
+        tok = tok.replace(".", "").replace(",", ".")
+    return sign + tok + rest
+
+
+def _read_commas(cols: dict, lines: list[int]) -> tuple[dict, list[str], str]:
+    """The numeric columns with commas resolved: a decimal comma read as a point, a thousands separator dropped,
+    and the ambiguous "1,000" read as the column reads (other values with a decimal comma or a decimal point; else
+    the other numeric columns of the file; else a decimal comma). Returns (columns, hints, key of the readings)."""
+    toks = {t: [_numtok(v) for v in cols[t]] for t in NUMERIC_TARGETS if t in cols}
+    count = {t: {"comma": 0, "point": 0, "ambiguous": 0} for t in toks}
+    for t, ks in toks.items():
+        c = count[t]
+        for x in ks:
+            if x is None:
+                continue
+            if x[0] in ("comma", "grouped_comma"):
+                c["comma"] += 1
+            elif x[0] in ("point", "thousands"):
+                c["point"] += 1
+            elif x[0] == "ambiguous":
+                c["ambiguous"] += 1
+    all_comma = sum(c["comma"] for c in count.values())
+    all_point = sum(c["point"] for c in count.values())
+    out, hints, key = dict(cols), [], []
+    for t, ks in toks.items():
+        c = count[t]
+        if not any(c.values()):
+            continue
+        if c["comma"] and not c["point"]:
+            dec, why = True, "other values of this column use a decimal comma"
+        elif c["point"] and not c["comma"]:
+            dec, why = False, "other values of this column use a decimal point"
+        elif all_comma and not all_point:
+            dec, why = True, "other numbers of the file use a decimal comma"
+        elif all_point and not all_comma:
+            dec, why = False, "other numbers of the file use a decimal point"
+        else:
+            dec, why = True, "nothing else in the file decides it"
+        vals = cols[t].tolist()
+        out[t] = pd.Series([v if x is None else _rewrite(x, dec) for v, x in zip(vals, ks)], dtype=object)
+        key.append(f"{t}:{int(dec)}")
+        amb = [i for i, x in enumerate(ks) if x is not None and x[0] == "ambiguous"]
+        if amb:
+            shown = []
+            for i in amb[:5]:
+                x = _num(out[t].iat[i])
+                shown.append(f"{vals[i]} as {x:g} (row {lines[i]})" if x is not None else f"{vals[i]} (row {lines[i]})")
+            n = len(amb)
+            hints.append(f"{LABELS[t]}: {n} value{'s' if n != 1 else ''} with a comma followed by three digits, read "
+                         f"with {'a decimal comma' if dec else 'the comma as a thousands separator'} ({why}): "
+                         + "; ".join(shown) + (f"; and {n - 5} more" if n > 5 else "") + ".")
+    return out, hints, "|".join(key)
+
+
+def _release_key(release, given=None):
+    """What identifies the release table in the cache of harmonised rows: the dataset's sha256 (given by the
+    routes), else the build or sha256 in the frame's attrs, "none" without a release; None: the frame itself (the
+    cache then keeps a reference to it, so the key cannot point at another table)."""
+    if given:
+        return str(given)
+    if release is None:
+        return "none"
+    a = getattr(release, "attrs", {}) or {}
+    s = a.get("sha256") or a.get("build")
+    return f"{s}:{len(release)}" if s and s != "unknown" else None
 
 
 class Prepared:
@@ -648,13 +1003,15 @@ class Prepared:
     cache: a dict kept with the table; harmonised rows are reused from it while the assignment of the columns that
     build_queries reads stays the same (the page checks again after every change)."""
 
-    def __init__(self, table: Table, mapping: dict, release: pd.DataFrame | None, cache: dict | None = None):
+    def __init__(self, table: Table, mapping: dict, release: pd.DataFrame | None, cache: dict | None = None,
+                 release_key=None):
         from .modeling import predict
         self.table, self.mapping = table, check_mapping(table, mapping)
         n = len(table)
         cols = {t: table.frame[j].reset_index(drop=True) if n else pd.Series([], dtype=object)
                 for t, j in self.mapping.items()}
         self.given = dict(cols)                          # as printed
+        cols, self.comma_hints, readings = _read_commas(cols, table.lines)
         self.notes = []
         for t in ("Temperatue_Celsius", "duration_h"):
             if t in cols:
@@ -682,15 +1039,16 @@ class Prepared:
             items.append(it)
         self.items = items
         self.cols = cols
-        key = (id(release), tuple(sorted((t, j) for t, j in self.mapping.items() if t in ITEM_FIELD)),
-               "|".join(self.notes))
+        key = (_release_key(release, release_key),
+               tuple(sorted((t, j) for t, j in self.mapping.items() if t in ITEM_FIELD)),
+               "|".join(self.notes), readings)
         hit = cache.get("harmonised") if cache is not None else None
-        if hit is not None and hit[0] == key:
+        if hit is not None and hit[0] == key and (key[0] is not None or hit[3] is release):
             self.q, self.msgs = hit[1], hit[2]
         else:
             self.q, self.msgs = harmonise(items, release)
             if cache is not None:
-                cache["harmonised"] = (key, self.q, self.msgs)
+                cache["harmonised"] = (key, self.q, self.msgs, release if key[0] is None else None)
         # the value
         ie_text = cols["IE"] if "IE" in cols else pd.Series([""] * n, dtype=object)
         self.ie = np.array([np.nan if (x := _num(v)) is None else x for v in ie_text], float) if n else np.zeros(0)
@@ -780,11 +1138,54 @@ def _same(a: float, b: float) -> bool:
     return np.isfinite(a) and np.isfinite(b) and abs(a - b) <= IE_TOLERANCE + 1e-9
 
 
+class _Bins:
+    """Entries (in the order added) per duplicate key, found by their value: the first entry of a key whose IE lies
+    within IE_TOLERANCE of a value, without going through every entry of the key (bins of IE_TOLERANCE width)."""
+
+    def __init__(self):
+        self.first: dict = {}               # key -> first entry
+        self.bins: dict = {}                # (key, bin) -> [(order, value, entry)]
+        self.n = 0
+
+    def add(self, key, value: float, entry) -> None:
+        self.first.setdefault(key, entry)
+        if np.isfinite(value):
+            self.bins.setdefault((key, math.floor(value / IE_TOLERANCE)), []).append((self.n, value, entry))
+        self.n += 1
+
+    def same(self, key, value: float):
+        if not np.isfinite(value):
+            return None
+        b = math.floor(value / IE_TOLERANCE)
+        best = None
+        for bb in (b - 1, b, b + 1):
+            for order, v, entry in self.bins.get((key, bb), ()):
+                if _same(v, value):
+                    if best is None or order < best[0]:
+                        best = (order, entry)
+                    break                    # later entries of this bin come after it
+        return None if best is None else best[1]
+
+
+def _release_bins(release: pd.DataFrame) -> _Bins:
+    """The release rows in _Bins, built once per loaded table (kept for the last one, as release_index)."""
+    hit = _RELEASE_INDEX.get("bins")
+    if hit is not None and hit[0] is release and hit[1] == len(release):
+        return hit[2]
+    bins = _Bins()
+    for k, items in release_index(release).items():
+        for s, v in items:
+            bins.add(k, v, (s, v))
+    with _LOCK:
+        _RELEASE_INDEX["bins"] = (release, len(release), bins)
+    return bins
+
+
 def _duplicates(prep: Prepared, release: pd.DataFrame | None, own_rows: pd.DataFrame) -> dict:
     """Per usable row (by position): ("duplicate" | "repeat", kind, what it matches) or absent."""
     keys = dup_keys(prep.q)
-    rel = release_index(release) if release is not None and len(release) else {}
-    own_index: dict = {}
+    rel = _release_bins(release) if release is not None and len(release) else _Bins()
+    own_index = _Bins()
     if len(own_rows):
         ok = dup_keys(own_rows)
         ids = own_rows["own_id"].astype(str).to_numpy()
@@ -792,45 +1193,50 @@ def _duplicates(prep: Prepared, release: pd.DataFrame | None, own_rows: pd.DataF
         ie = pd.to_numeric(own_rows["IE"], errors="coerce").to_numpy(float)
         for k, i, b, v in zip(ok, ids, bl, ie):
             if k:
-                own_index.setdefault(k, []).append((i, b, float(v)))
-    seen: dict = {}
+                own_index.add(k, float(v), (i, b, float(v)))
+    seen = _Bins()
     out = {}
     lines = prep.table.lines
     for i in prep.usable:
         k, v = keys[i], prep.ie[i]
         found = None
-        earlier = seen.get(k, [])
-        d = next((j for j in earlier if _same(prep.ie[j], v)), None)
+        d = seen.same(k, v)
         if d is not None:
             found = ("duplicate", "file", {"row": lines[d], "IE": float(prep.ie[d])})
         if found is None:
-            d = next((x for x in own_index.get(k, []) if _same(x[2], v)), None)
+            d = own_index.same(k, v)
             if d is not None:
                 found = ("duplicate", "own", {"own_id": d[0], "batch": d[1], "IE": d[2]})
         if found is None:
-            d = next((x for x in rel.get(k, []) if _same(x[1], v)), None)
+            d = rel.same(k, v)
             if d is not None:
                 found = ("duplicate", "release", {"sample_id": d[0], "IE": d[1]})
         if found is None:
-            if earlier:
-                j = earlier[0]
+            if k in seen.first:
+                j = seen.first[k]
                 found = ("repeat", "file", {"row": lines[j], "IE": float(prep.ie[j])})
-            elif own_index.get(k):
-                x = own_index[k][0]
+            elif k in own_index.first:
+                x = own_index.first[k]
                 found = ("repeat", "own", {"own_id": x[0], "batch": x[1], "IE": x[2]})
-            elif rel.get(k):
-                x = rel[k][0]
+            elif k in rel.first:
+                x = rel.first[k]
                 found = ("repeat", "release", {"sample_id": x[0], "IE": None if np.isnan(x[1]) else x[1]})
         if found is not None:
             out[i] = found
         if k:
-            seen.setdefault(k, []).append(i)
+            seen.add(k, float(v), i)
     return out
 
 
 # =============================================================================================== check and add
 def _num_hints(prep: Prepared) -> list[str]:
     hints = []
+    several = value_columns(prep.table)
+    if several:
+        names = ", ".join(repr(prep.table.columns[j]) for j in several)
+        hints.append(f"The file has {len(several)} value columns ({names}): one row can hold one value, so assign one "
+                     "of them and import the file once per method.")
+    hints.extend(prep.comma_hints)
     ie = prep.ie[~np.isnan(prep.ie)] if len(prep.ie) else prep.ie
     if len(ie) >= 3 and np.all((ie >= 0) & (ie <= 1)) and np.any(ie > 0):
         hints.append("All values lie between 0 and 1: are they fractions instead of percent? IE is read in percent "
@@ -864,11 +1270,11 @@ def _group_messages(prep: Prepared) -> list[dict]:
 
 
 def check(table: Table, mapping: dict, release: pd.DataFrame | None = None,
-          own_rows: pd.DataFrame | None = None, cache: dict | None = None) -> dict:
+          own_rows: pd.DataFrame | None = None, cache: dict | None = None, release_key=None) -> dict:
     """Everything the warning of the page needs, without writing (see the module docstring). release: the loaded
     release table (Dataset.df; for the vocabulary of the harmonisation and the duplicates); own_rows: the store
-    (default: samples()); cache: see Prepared."""
-    prep = Prepared(table, mapping, release, cache)
+    (default: samples()); cache, release_key (the dataset's sha256): see Prepared."""
+    prep = Prepared(table, mapping, release, cache, release_key)
     own_rows = samples() if own_rows is None else own_rows
     n = len(table)
     missing = [LABELS[t] for t in REQUIRED if t not in prep.mapping]
@@ -901,6 +1307,7 @@ def check(table: Table, mapping: dict, release: pd.DataFrame | None = None,
         "messages": msgs[:40], "message_groups": len(msgs),
         "duplicates": kinds["duplicate"], "repeats": kinds["repeat"],
         "hints": _num_hints(prep) if n else [], "notes": prep.notes,
+        "value_columns": [{"index": j, "name": table.columns[j]} for j in value_columns(table)],
         "rule": DUPLICATE_RULE,
     }
 
@@ -912,13 +1319,15 @@ DUPLICATE_RULE = ("Same compound (first block of the InChIKey), base metal, medi
 
 
 def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_duplicates: bool = True,
-        label: str = "", origin: str = "import", data_path=None, cache: dict | None = None) -> dict:
+        label: str = "", origin: str = "import", data_path=None, cache: dict | None = None,
+        release_key=None) -> dict:
     """Add the usable rows of the table as one batch. Returns {"batch": entry, "added": n, "added_rows": [row
     numbers], "skipped": {"duplicates": [...], "refused": [...]}, "message": text}. data_path: the loaded release
-    file, never inside the store folder (checked)."""
+    file, never inside the store folder (checked). StoreUnavailable when the store cannot be read or written now
+    (nothing changed)."""
     if data_path is not None and pathlib.Path(data_path).resolve().parent == store_dir().resolve():
         raise ValueError("The store of your samples may not be the folder of the release table.")
-    prep = Prepared(table, mapping, release, cache)
+    prep = Prepared(table, mapping, release, cache, release_key)
     missing = [LABELS[t] for t in REQUIRED if t not in prep.mapping]
     if missing:
         raise ValueError(f"Assign {' and '.join(missing)} first: without {'them' if len(missing) > 1 else 'it'} "
@@ -928,7 +1337,8 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
         own_rows = samples()
         dups = _duplicates(prep, release, own_rows)
         take = [i for i in prep.usable if not (skip_duplicates and dups.get(i, ("",))[0] == "duplicate")]
-        skipped_dup = [table.lines[i] for i in prep.usable if i not in set(take)]
+        taken = set(take)
+        skipped_dup = [table.lines[i] for i in prep.usable if i not in taken]
         refused = [table.lines[i] for i, r in enumerate(prep.reason) if r]
         if not take:
             why = ("all usable rows are duplicates of rows already there" if prep.usable else
@@ -943,6 +1353,7 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
                  "rows_in_file": len(table),
                  "mapping": {t: table.columns[j] for t, j in prep.mapping.items()},
                  "columns": {t: j for t, j in prep.mapping.items()},
+                 "header_row": table.header_row,
                  "discarded_columns": [h for j, h in enumerate(table.columns) if j not in set(prep.mapping.values())],
                  "skipped": {"duplicates": len(skipped_dup), "refused": len(refused)}}
         all_rows = pd.concat([own_rows, new], ignore_index=True) if len(own_rows) else new
@@ -969,7 +1380,7 @@ def _sample_rows(prep: Prepared, take: list[int], bid: str, when: str, origin: s
     for t in KEPT_AS_GIVEN:
         out[t] = prep.given[t].iloc[take].to_numpy() if t in prep.given else ""
     out["Year"] = [(lambda x: None if x is None or not float(x).is_integer() else int(x))(_num(v)) for v in
-                   (prep.given["Year"].iloc[take] if "Year" in prep.given else [""] * len(take))]
+                   (prep.cols["Year"].iloc[take] if "Year" in prep.cols else [""] * len(take))]
     out["IE"] = prep.ie[take]
     out["IP"] = scale.ip_of(out["IE"].to_numpy(float))
     for t in TARGET_KEYS:
@@ -1042,36 +1453,83 @@ def empty() -> pd.DataFrame:
     return conform(pd.DataFrame())
 
 
-def samples() -> pd.DataFrame:
-    """Every stored sample (an empty frame when there is no store or it is damaged)."""
-    p = samples_path()
-    if not p.exists():
-        return empty()
-    try:
-        return conform(pd.read_parquet(p))
-    except Exception:                                   # noqa: BLE001 - damaged: read as empty, kept at the next write
-        return empty()
+class StoreUnavailable(OSError):
+    """A file of the store cannot be read or written now (another program holds it, a network drive is away):
+    nothing was changed. Not a damaged file: that one reads, but does not parse."""
 
 
-def _keep_damaged(p: pathlib.Path, readable) -> None:
-    if p.exists() and not readable(p):
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+BUSY_READ = "The file with your samples cannot be read at the moment (open in another program?): nothing was changed."
+BUSY_WRITE = ("The file with your samples cannot be written at the moment (open in another program?): nothing was "
+              "changed.")
+
+
+def _retry(fn, message: str, p: pathlib.Path):
+    """fn() tried READ_TRIES times on OSError (waits READ_WAIT, 2 READ_WAIT, ...), then StoreUnavailable."""
+    last = None
+    for k in range(READ_TRIES):
         try:
-            os.replace(p, p.with_name(f"{p.stem}.damaged-{stamp}{p.suffix}"))
-        except OSError:
-            pass
+            return fn()
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            last = e
+            if k < READ_TRIES - 1:
+                time.sleep(READ_WAIT * (k + 1))
+    raise StoreUnavailable(f"{message} ({p.name}: {type(last).__name__})")
 
 
-def _parquet_ok(p) -> bool:
+def _read_bytes(p: pathlib.Path) -> bytes | None:
+    """The bytes of a store file; None when there is none; StoreUnavailable when it cannot be read now."""
     try:
-        pd.read_parquet(p)
-        return True
-    except Exception:                                   # noqa: BLE001
-        return False
+        return _retry(p.read_bytes, BUSY_READ, p)
+    except FileNotFoundError:
+        return None
 
 
-def _json_ok(p) -> bool:
-    return _batches_raw(p) is not None
+def _parse_samples(raw: bytes):
+    """The frame of the bytes of samples.parquet, or None when they do not parse (a damaged file)."""
+    try:
+        return conform(pd.read_parquet(io.BytesIO(raw)))
+    except Exception:                                   # noqa: BLE001 - pyarrow raises several types
+        return None
+
+
+def samples() -> pd.DataFrame:
+    """Every stored sample: an empty frame when there is no store, or when the file reads but does not parse (a
+    damaged file: kept as samples.damaged-<time>.parquet before the next write, listed by state()). A file that
+    cannot be read at the moment (another program holds it) is read again a few times, then StoreUnavailable: it
+    is never taken for empty."""
+    raw = _read_bytes(samples_path())
+    if raw is None:
+        return empty()
+    df = _parse_samples(raw)
+    return empty() if df is None else df
+
+
+def _keep_copy(p: pathlib.Path, move: bool) -> None:
+    """Keep a store file as <stem>.damaged-<time><suffix> beside it (moved, or copied when it is still needed);
+    StoreUnavailable when that is not possible (then nothing is written over it)."""
+    import shutil
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = p.with_name(f"{p.stem}.damaged-{stamp}{p.suffix}")
+    if dest.exists():
+        dest = p.with_name(f"{p.stem}.damaged-{stamp}-{uuid.uuid4().hex[:4]}{p.suffix}")
+    _retry((lambda: os.replace(p, dest)) if move else (lambda: shutil.copy2(p, dest)), BUSY_WRITE, p)
+
+
+def kept_copies() -> list[dict]:
+    """The copies of store files kept because they could not be read or held entries that could not be used:
+    [{"name", "date", "bytes"}], oldest first."""
+    d = store_dir()
+    out = []
+    for p in sorted(d.glob("*.damaged-*")) if d.is_dir() else []:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append({"name": p.name, "bytes": int(st.st_size),
+                    "date": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds")})
+    return sorted(out, key=lambda x: x["date"])
 
 
 def _atomic(p: pathlib.Path, write) -> None:
@@ -1079,7 +1537,7 @@ def _atomic(p: pathlib.Path, write) -> None:
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         write(tmp)
-        os.replace(tmp, p)
+        _retry(lambda: os.replace(tmp, p), BUSY_WRITE, p)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -1087,28 +1545,42 @@ def _atomic(p: pathlib.Path, write) -> None:
 def _write_samples(df: pd.DataFrame) -> None:
     p = samples_path()
     with _LOCK:
-        _keep_damaged(p, _parquet_ok)
+        raw = _read_bytes(p)
+        if raw is not None and _parse_samples(raw) is None:
+            _keep_copy(p, move=True)
         _atomic(p, lambda t: conform(df).to_parquet(t, index=False))
 
 
-def _batches_raw(p):
+def _parse_batches(raw: bytes):
+    """The list of entries of the bytes of batches.json, or None when they do not parse."""
     try:
-        obj = json.loads(pathlib.Path(p).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
+        obj = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
         return None
     items = obj.get("batches") if isinstance(obj, dict) else None
     return items if isinstance(items, list) else None
 
 
+def _valid_batch(b) -> bool:
+    return isinstance(b, dict) and isinstance(b.get("id"), str)
+
+
 def _read_batches() -> list[dict]:
-    items = _batches_raw(batches_path()) or []
-    return [b for b in items if isinstance(b, dict) and isinstance(b.get("id"), str)]
+    raw = _read_bytes(batches_path())
+    items = (_parse_batches(raw) if raw is not None else None) or []
+    return [b for b in items if _valid_batch(b)]
 
 
 def _write_batches(items: list[dict]) -> None:
     p = batches_path()
     with _LOCK:
-        _keep_damaged(p, _json_ok)
+        raw = _read_bytes(p)
+        if raw is not None:
+            old = _parse_batches(raw)
+            if old is None:
+                _keep_copy(p, move=True)                         # damaged
+            elif not all(_valid_batch(b) for b in old):
+                _keep_copy(p, move=False)                        # entries this write drops: kept in a copy
         text = json.dumps({"format": FORMAT, "batches": items}, indent=2, ensure_ascii=False)
         _atomic(p, lambda t: t.write_text(text, encoding="utf-8"))
 
@@ -1168,12 +1640,17 @@ EXPORT = ["own_id", "isomeric_SMILES", "inchikey", "inchikey_skeleton", "IUPAC",
 
 
 def export(path) -> pathlib.Path:
-    """Every stored sample as CSV or Excel (by the ending) in ExCorr 2.0 column names, with the batch's label and
-    file; text cells that a spreadsheet would run as a formula get a leading '."""
+    """Every stored sample as CSV or Excel in ExCorr 2.0 column names, with the batch's label and file, written to
+    exactly this path: the ending decides the format (.csv or .xlsx); any other ending is refused (ValueError,
+    nothing written). Text cells that a spreadsheet would run as a formula get a leading '."""
     from .prediction import _no_formula
     p = pathlib.Path(str(path).strip().strip('"'))
     if not p.is_absolute():
         raise ValueError("Give the full path of the file (choose it in the dialog).")
+    if p.suffix.lower() not in (".csv", ".xlsx"):
+        raise ValueError(f"The export is written as .csv or .xlsx; {p.name!r} has "
+                         f"{'the ending ' + p.suffix if p.suffix else 'no ending'}. Choose a name ending in .csv or "
+                         ".xlsx: nothing was written.")
     df = samples()
     if not len(df):
         raise ValueError("There are no samples to export yet.")
@@ -1187,35 +1664,48 @@ def export(path) -> pathlib.Path:
     if p.suffix.lower() == ".xlsx":
         out.to_excel(p, index=False)
     else:
-        if p.suffix.lower() != ".csv":
-            p = p.with_suffix(".csv")
         out.to_csv(p, index=False, encoding="utf-8-sig")
     return p
 
 
 def state() -> dict:
+    """The page's start: folder, counts, targets, limits, the duplicate rule and `kept`, the copies of store files
+    that could not be read (kept_copies), so that the page can say so."""
     df = samples()
     return {"folder": str(store_dir()), "samples": int(len(df)), "batches": len(batches()),
+            "kept": kept_copies(),
             "targets": target_list(), "groups": [{"key": k, "label": lab} for k, lab in GROUPS],
-            "limits": {"bytes": MAX_BYTES, "rows": MAX_ROWS, "columns": MAX_COLUMNS, "preview": PREVIEW_ROWS},
+            "limits": {"bytes": MAX_BYTES, "rows": MAX_ROWS, "columns": MAX_COLUMNS, "preview": PREVIEW_ROWS,
+                       "cells_in_memory": CACHE_CELLS},
             "rule": DUPLICATE_RULE}
 
 
 # =============================================================================================== tables in memory
 class Tables:
     """Tables read for the page, kept in memory under a token for check and add (the file is read once): at most
-    `size` tables, each for `ttl` seconds after its last use."""
+    `size` tables and at most `cells` cells (rows x columns) together, the least recently used dropped first (the
+    newest table is always kept, so one table of the largest size, 20,000 x 500, can be read), each for `ttl`
+    seconds after its last use. A table put under the `key` of an earlier one (the same file read again: another
+    sheet, another header row) replaces it."""
 
-    def __init__(self, size: int = 4, ttl: float = 3 * 3600):
-        self.size, self.ttl = size, ttl
+    def __init__(self, size: int = 4, ttl: float = 3 * 3600, cells: int = CACHE_CELLS):
+        self.size, self.ttl, self.cells = size, ttl, cells
         self._d: OrderedDict = OrderedDict()
         self._lock = threading.Lock()
 
-    def put(self, table: Table) -> str:
+    @staticmethod
+    def _cells(table: Table) -> int:
+        return max(1, len(table)) * max(1, len(table.columns))
+
+    def put(self, table: Table, key=None) -> str:
         token = secrets.token_urlsafe(12)
         with self._lock:
-            self._d[token] = [table, time.monotonic(), {}]
-            while len(self._d) > self.size:
+            if key is not None:
+                for old in [t for t, v in self._d.items() if v[3] == key]:
+                    del self._d[old]
+            self._d[token] = [table, time.monotonic(), {}, key, self._cells(table)]
+            while len(self._d) > 1 and (len(self._d) > self.size or
+                                        sum(v[4] for v in self._d.values()) > self.cells):
                 self._d.popitem(last=False)
         return token
 

@@ -12,9 +12,11 @@
   var how = {};             // column index -> "name" | "guess" | "user"
   var why = {};             // column index -> reason of the automatic assignment
   var picked = null;        // the target picked up by a click or the keyboard
-  var drag = null;          // {t, x0, y0, ghost, on, over}
+  var drag = null;          // {t, id (pointer), x0, y0, ghost, on, over, el}
   var dragEnded = 0;        // time a drag ended: the click the browser sends after it is ignored
   var check = null, checking = false, checkSeq = 0, checkTimer = null;
+  var rereadAt = 0;         // time the file was last read again by itself after a 410
+  var readError = "";       // the message of the last read that failed
   var batchList = [], openBatch = null, rowsOffset = 0, sureDel = null;
   var PAGE = 50;
 
@@ -71,11 +73,26 @@
       "<p><b>Your samples are stored on this computer only</b>, in the folder " +
       '<span class="mono folder">' + esc(ST.folder) + "</span>, and nothing is sent anywhere. They are kept apart " +
       "from ExCorr 2.0 and never written into its data file. " + '<span id="o-train"></span></p>' +   // stage 2
+      '<div id="o-kept" class="kept"></div>' +
       "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. If you want to share yours, " +
       "export them and send the exported file to the authors of ExCorr 2.0 (see the paper or the repository). " +
       '<button id="o-export">Export for sending…</button></p>';
     document.getElementById("o-export").onclick = exportAll;
+    renderKept(ST.kept);
     loadTraining();
+  }
+
+  /* copies of store files that could not be read: kept in the folder, never removed silently */
+  function renderKept(kept) {
+    var el = document.getElementById("o-kept");
+    if (!el || !kept) return;
+    if (!kept.length) { el.innerHTML = ""; return; }
+    el.innerHTML = '<p class="warn">' + (kept.length === 1 ? "A file of your samples could not be read and was " +
+      "kept as a copy" : kept.length + " files of your samples could not be read and were kept as copies") +
+      " (they are not used; look at them, then remove them yourself) in the folder " +
+      '<span class="mono folder">' + esc(ST.folder) + "</span>: " + kept.map(function (k) {
+        return '<span class="mono">' + esc(k.name) + "</span> (" + esc(String(k.date || "").replace("T", " ")) + ")";
+      }).join(", ") + ".</p>";
   }
 
   /* ---- stage 2: whether the models of the page Predict use the samples (training set, see training.py) ---- */
@@ -109,7 +126,12 @@
 
   function wire() {
     document.getElementById("o-load").onclick = function () { load(null); };
-    document.getElementById("o-sheet").onchange = function () { readFile(T && T.path, this.value); };
+    document.getElementById("o-sheet").onchange = function () { readFile(T && T.path, this.value, null); };
+    document.getElementById("o-head").onchange = function () {
+      var n = parseInt(this.value, 10);
+      if (!T || !(n >= 1)) { if (T) this.value = T.header_row; return; }
+      if (n !== T.header_row) readFile(T.path, T.sheet, n);
+    };
     document.getElementById("o-cancel").onclick = function () { closeMap(""); };
     document.getElementById("o-add").onclick = addNow;
     var tray = document.getElementById("tray");
@@ -139,41 +161,76 @@
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && (picked || drag)) { cancelDrag(); picked = null; renderMap(); }
     });
+    window.addEventListener("blur", function () { if (drag) cancelDrag(); });     // no ghost left behind
   }
 
   /* ---------------------------------------------------------------- loading a table */
   function load() {
     EXR.chooseFile({ purpose: "table", title: "Choose a table of your measurements (CSV, Excel or parquet)" })
-      .then(function (p) { if (p) readFile(p, null); })
+      .then(function (p) { if (p) readFile(p, null, null); })
       .catch(function (e) { message(e.message, true); });
   }
 
-  function readFile(path, sheet) {
-    if (!path) return;
+  /* keep: {columns, assign, how} of the table before (read again after a 410): the assignment stays where a
+     column of the same name is still there (at the same position first) */
+  function readFile(path, sheet, headerRow, keep) {
+    if (!path) return Promise.resolve(null);
     message("reading the table…");
-    call("own/read", { path: path, sheet: sheet || null }).then(function (r) {
+    return call("own/read", { path: path, sheet: sheet || null, header_row: headerRow || null }).then(function (r) {
       r.path = path;
       T = r;
       assign = {}; how = {}; why = {}; picked = null; check = null;
-      Object.keys(r.mapping || {}).forEach(function (t) { assign[t] = r.mapping[t]; });
-      r.columns.forEach(function (c) {
-        if (c.target) how[c.index] = c.how === "name" ? "name" : "guess";
-        why[c.index] = c.reason || "";
-      });
+      r.columns.forEach(function (c) { why[c.index] = c.reason || ""; });
+      if (keep) {
+        var used = {};
+        Object.keys(keep.assign).forEach(function (t) {
+          var j = keep.assign[t], name = keep.columns[j] ? keep.columns[j].name : null, at = null;
+          if (name === null) return;
+          if (r.columns[j] && r.columns[j].name === name && !used[j]) at = j;
+          else r.columns.forEach(function (c) { if (at === null && c.name === name && !used[c.index]) at = c.index; });
+          if (at === null) return;
+          used[at] = true;
+          assign[t] = at;
+          how[at] = keep.how[j] || "user";
+        });
+      } else {
+        Object.keys(r.mapping || {}).forEach(function (t) { assign[t] = r.mapping[t]; });
+        r.columns.forEach(function (c) { if (c.target) how[c.index] = c.how === "name" ? "name" : "guess"; });
+      }
       message("");
       var sb = document.getElementById("o-sheet-box"), sel = document.getElementById("o-sheet");
       sb.hidden = !(r.sheets && r.sheets.length > 1);
       sel.innerHTML = (r.sheets || []).map(function (s) {
         return '<option value="' + esc(s) + '"' + (s === r.sheet ? " selected" : "") + ">" + esc(s) + "</option>";
       }).join("");
+      document.getElementById("o-head-box").hidden = r.header_row == null;
+      document.getElementById("o-head").value = r.header_row == null ? "" : r.header_row;
       document.getElementById("o-file").textContent = r.file + (r.sheet ? " (sheet " + r.sheet + ")" : "") + ": " +
         plural(r.rows, "row") + ", " + plural(r.columns.length, "column");
-      document.getElementById("o-label").value = "";
+      if (!keep) document.getElementById("o-label").value = "";
       document.getElementById("mapview").hidden = false;
       renderBody();
       renderMap();
       scheduleCheck(0);
-    }).catch(function (e) { message(e.message, true); });
+      return r;
+    }).catch(function (e) {
+      readError = e.message;
+      message(e.message, true);
+      if (T) document.getElementById("o-head").value = T.header_row == null ? "" : T.header_row;
+      return null;
+    });
+  }
+
+  /* 410: the table is no longer in memory. The page knows the file: it reads it again by itself (once within a
+     short time; a second 410 closes the view) and keeps the assignment where the columns are still there. */
+  function reread(err, then) {
+    if (!T || !T.path || Date.now() - rereadAt < 5000) { closeMap(); message(err.message, true); return; }
+    rereadAt = Date.now();
+    var keep = { columns: T.columns, assign: assign, how: how };
+    readFile(T.path, T.sheet, T.header_row, keep).then(function (r) {
+      if (!r) { var why = readError; closeMap(); message(why, true); return; }   // the file is gone or not chosen
+      if (then) message(then);
+    });
   }
 
   function closeMap(text) {
@@ -181,6 +238,7 @@
     checkSeq++;
     document.getElementById("mapview").hidden = true;
     document.getElementById("o-sheet-box").hidden = true;
+    document.getElementById("o-head-box").hidden = true;
     document.getElementById("o-file").textContent = "";
     message(text || "");
   }
@@ -328,15 +386,22 @@
 
   /* pointer dragging: a ghost follows the pointer; a short press without movement is a click */
   function onDown(e) {
+    if (drag) return;                             // a second pointer while one drags: ignored
     if (e.button !== 0 || e.target.closest("button")) return;
     var c = e.target.closest(".chip");
     if (!c) return;
     e.preventDefault();
-    drag = { t: c.getAttribute("data-t"), x0: e.clientX, y0: e.clientY, ghost: null, on: false, over: null, el: c };
+    drag = { t: c.getAttribute("data-t"), id: e.pointerId, x0: e.clientX, y0: e.clientY, ghost: null, on: false,
+      over: null, el: c };
+    try { c.setPointerCapture(e.pointerId); } catch (err) { /* the pointer is gone already */ }
+    c.addEventListener("lostpointercapture", onLost);
     document.addEventListener("pointermove", onMove);
     document.addEventListener("pointerup", onUp);
-    document.addEventListener("pointercancel", cancelDrag);
+    document.addEventListener("pointercancel", onCancel);
   }
+
+  function onCancel(e) { if (drag && e.pointerId === drag.id) cancelDrag(); }
+  function onLost(e) { if (drag && e.pointerId === drag.id) cancelDrag(); }     // capture lost without a pointerup
 
   function targetUnder(x, y) {
     var el = document.elementFromPoint(x, y);
@@ -347,7 +412,7 @@
   }
 
   function onMove(e) {
-    if (!drag) return;
+    if (!drag || e.pointerId !== drag.id) return;
     if (!drag.on) {
       if (Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) < 6) return;
       drag.on = true;
@@ -370,7 +435,7 @@
   }
 
   function onUp(e) {
-    if (!drag) return;
+    if (!drag || e.pointerId !== drag.id) return;
     var d = drag;
     var over = d.on ? targetUnder(e.clientX, e.clientY) : null;
     cancelDrag();
@@ -383,7 +448,12 @@
   function cancelDrag() {
     document.removeEventListener("pointermove", onMove);
     document.removeEventListener("pointerup", onUp);
-    document.removeEventListener("pointercancel", cancelDrag);
+    document.removeEventListener("pointercancel", onCancel);
+    if (drag && drag.el) {
+      drag.el.removeEventListener("lostpointercapture", onLost);
+      try { if (drag.el.hasPointerCapture && drag.el.hasPointerCapture(drag.id)) drag.el.releasePointerCapture(drag.id); }
+      catch (err) { /* released already */ }
+    }
     if (drag && drag.ghost && drag.ghost.parentNode) drag.ghost.parentNode.removeChild(drag.ghost);
     document.body.classList.remove("dragging");
     drag = null;
@@ -411,7 +481,7 @@
     }).catch(function (e) {
       if (seq !== checkSeq) return;
       checking = false;
-      if (e.status === 410) { closeMap(); message(e.message, true); return; }
+      if (e.status === 410) { reread(e, ""); return; }
       check = { error: e.message };
       renderWarn(); updateButton();
     });
@@ -538,7 +608,11 @@
       loadBatches();
       loadTraining();
     }).catch(function (e) {
-      if (e.status === 410) { closeMap(); message(e.message, true); return; }
+      if (e.status === 410) {
+        reread(e, "The table was no longer in memory and was read again from the file: nothing was added. Check " +
+          "the assignment and click the button again.");
+        return;
+      }
       message(e.message, true);
       updateButton();
     });
@@ -549,6 +623,7 @@
     return EXR.api("own/batches").then(function (r) {
       batchList = r.batches || [];
       renderBatches(r.samples || 0);
+      renderKept(r.kept);
       if (openBatch && !batchList.some(function (b) { return b.id === openBatch; })) {
         openBatch = null;
         document.getElementById("rowsview").innerHTML = "";

@@ -313,7 +313,7 @@ def test_routes(client, tmp_path, table_file):
     assert bad.status_code == 400 and "no column" in bad.json()["detail"]
     assert client.post("/api/own/check", json={"token": "gone", "mapping": {}}, headers=H).status_code == 410
     a = client.post("/api/own/add", json={"token": tok, "mapping": r["mapping"], "label": "x"}, headers=H).json()
-    assert a["added"] == 2 and a["state"] == {"samples": 2, "batches": 1}
+    assert a["added"] == 2 and a["state"] == {"samples": 2, "batches": 1, "kept": []}
     a2 = client.post("/api/own/add", json={"token": tok, "mapping": r["mapping"]}, headers=H).json()
     assert a2["added"] == 0
     bl = client.get("/api/own/batches").json()
@@ -343,3 +343,274 @@ def test_the_page_is_in_the_navigation(client):
     js = client.get("/common.js").text
     assert '["own.html", "Your data"]' in js and js.index("predict.html") < js.index("own.html")
     assert client.get("/own.html").status_code == 200 and client.get("/own.js").status_code == 200
+
+
+# =============================================================================================== audit fixes
+def test_a_store_file_held_by_another_program_is_never_taken_for_damaged(client, dataset, monkeypatch):
+    t = table(["SMILES", "IE"], [[BTA, "92"], ["NC(N)=S", "50"]])
+    own.add(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    p = own.samples_path()
+    before = p.read_bytes()
+    monkeypatch.setattr(own, "READ_WAIT", 0.0)
+    real = own.pathlib.Path.read_bytes
+    fails = {"n": 0}
+
+    def busy(self):
+        if self.name == "samples.parquet" and fails["n"] > 0:
+            fails["n"] -= 1
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process")
+        return real(self)
+    monkeypatch.setattr(own.pathlib.Path, "read_bytes", busy)
+    fails["n"] = own.READ_TRIES - 1                       # held for a moment: read again, all there
+    assert len(own.samples()) == 2
+    fails["n"] = 10 ** 6                                  # held for good: a clear error, nothing changed
+    with pytest.raises(own.StoreUnavailable, match="cannot be read at the moment"):
+        own.samples()
+    with pytest.raises(own.StoreUnavailable):
+        own.add(table(["SMILES", "IE"], [["CCO", "10"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    r = client.get("/api/own/state")
+    assert r.status_code == 503 and "open in another program?" in r.json()["detail"]
+    assert "nothing was changed" in client.get("/api/own/batches").json()["detail"]
+    fails["n"] = 0
+    assert p.read_bytes() == before and not list(own.store_dir().glob("*.damaged-*"))
+    assert len(own.samples()) == 2 and own.state()["kept"] == []
+
+
+def test_kept_copies_of_damaged_files_are_reported(client, dataset):
+    d = own.store_dir()
+    d.mkdir(parents=True)
+    own.samples_path().write_bytes(b"not parquet")        # reads, but does not parse: damaged
+    own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    st = client.get("/api/own/state").json()
+    assert [k["name"][:16] for k in st["kept"]] == ["samples.damaged-"] and st["kept"][0]["date"][:2] == "20"
+    assert client.get("/api/own/batches").json()["kept"] == st["kept"]
+
+
+def test_invalid_entries_of_batches_json_are_kept_in_a_copy(dataset):
+    d = own.store_dir()
+    d.mkdir(parents=True)
+    own.batches_path().write_text(json.dumps({"format": 1, "batches": [{"id": "x1", "label": "ok"}, {"label": "no id"},
+                                                                         "junk"]}), encoding="utf-8")
+    own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    copies = list(d.glob("batches.damaged-*.json"))
+    assert len(copies) == 1 and "no id" in copies[0].read_text(encoding="utf-8")
+    assert [b["id"] for b in json.loads(own.batches_path().read_text(encoding="utf-8"))["batches"]][0] == "x1"
+
+
+def one_column(header, values=("1", "2")):
+    return own.propose(table([header], [[v] for v in values]))["columns"][0]
+
+
+def test_units_in_headers_unknown_ones_are_guesses_known_ones_converted(dataset):
+    for h in ("Time (months)", "Temperature (°R)", "IE (fraction)", "Inhibitor concentration (furlongs)"):
+        c = one_column(h)
+        assert c["how"] == "guess" and "not understood" in c["reason"] and h.split("(")[1][:-1] in c["reason"], h
+    cases = [("Time (min.)", "60", 1), ("t (mins)", "120", 2), ("Time (minutes)", "30", 0.5), ("time (sec)", "3600", 1),
+             ("time (s)", "7200", 2), ("Time (d)", "1", 24), ("Time (days)", "2", 48), ("Time (weeks)", "1", 168),
+             ("Time (w)", "1", 168), ("Temperature (°K)", "298.15", 25), ("Temperature (K)", "300", 26.85),
+             ("Temperature (°F)", "212", 100)]
+    for h, v, want in cases:
+        c = one_column(h, (v,))
+        assert c["how"] == "name", h
+        t = table(["SMILES", "IE", h], [[BTA, "90", v], [BTA, "80", v]])
+        m = {"isomeric_SMILES": 0, "IE": 1, c["target"]: 2}
+        prep = own.Prepared(t, m, dataset.df)
+        assert round(float(prep.q[c["target"]].iloc[0]), 2) == want, h
+        notes = own.check(t, m, dataset.df, own_rows=own.empty())["notes"]
+        unit = h.split("(")[1][:-1]
+        assert any(f"{v} {unit} read as" in n and "(2 rows)" in n for n in notes), (h, notes)
+
+
+def test_a_comma_followed_by_three_digits_is_read_as_its_column_reads(dataset):
+    m = {"isomeric_SMILES": 0, "IE": 1, "duration_h": 2}
+
+    def run(times, ies=("90", "80", "70")):
+        t = table(["SMILES", "IE", "time (h)"], [[s, i, x] for s, i, x in zip([BTA, "NC(N)=S", "CCO"], ies, times)])
+        c = own.check(t, m, dataset.df, own_rows=own.empty())
+        return t, own.Prepared(t, m, dataset.df).q["duration_h"].tolist(), c["hints"]
+    _, q, hints = run(["1,000", "2,5", "3"])              # a decimal comma elsewhere in the column
+    assert q[0] == 1.0 and q[1] == 2.5
+    assert any("1,000 as 1 (row 2)" in h and "decimal comma" in h and "this column" in h for h in hints), hints
+    t, q, hints = run(["1,000", "2.5", "12,500"])         # a decimal point elsewhere: thousands
+    assert q[0] == 1000 and q[2] == 12500
+    assert any("1,000 as 1000 (row 2)" in h and "12,500 as 12500 (row 4)" in h for h in hints), hints
+    own.add(t, m, dataset.df)                             # add reads them as the check does
+    assert sorted(own.samples()["duration_h"].tolist()) == [2.5, 1000, 12500]
+    _, q, hints = run(["1,000", "", ""], ies=("92,5", "80", "70"))     # nothing in the column: the file decides
+    assert q[0] == 1.0 and any("other numbers of the file use a decimal comma" in h for h in hints)
+    _, q, hints = run(["5", "6", "7"])
+    assert not any("comma" in h for h in hints)
+
+
+def test_utf16_and_byte_order_marks(tmp_path):
+    text = "Inhibitor\tSMILES\tTemperatur [°C]\tIE (%)\nBTA\tc1ccc2[nH]nnc2c1\t25\t92,5\n"
+    for name, data in [("le_bom.txt", b"\xff\xfe" + text.encode("utf-16-le")),
+                       ("be_bom.txt", b"\xfe\xff" + text.encode("utf-16-be")),
+                       ("le_nobom.txt", text.encode("utf-16-le")), ("be_nobom.txt", text.encode("utf-16-be")),
+                       ("u8bom.csv", b"\xef\xbb\xbf" + text.encode("utf-8"))]:
+        (tmp_path / name).write_bytes(data)
+        t = own.read_table(tmp_path / name)
+        assert t.columns == ["Inhibitor", "SMILES", "Temperatur [°C]", "IE (%)"], name
+        assert t.frame.values.tolist() == [["BTA", BTA, "25", "92,5"]], name
+
+
+MATCHED = {"Inhibitor (mM)": ("conc_mM", "name"), "Inhibitor conc.": ("conc_value", "name"),
+           "c(inhibitor) [ppm]": ("conc_value", "name"), "Measurement (%)": (None, None),
+           "Conc. HCl (M)": ("medium_conc_M", "name"), "HCl concentration (M)": ("medium_conc_M", "name"),
+           "Concentration of NaCl (wt%)": ("medium_conc_M", "guess"), "c(H2SO4)": ("medium_conc_M", "guess"),
+           "acid concentration": ("medium_conc_M", "name"), "Medium (M)": ("medium_conc_M", "name"),
+           # right before, and still
+           "Inhibitor": ("IUPAC", "name"), "Konzentration (mM)": ("conc_mM", "name"), "c (ppm)": ("conc_value", "name"),
+           "inhibitor concentration [mM]": ("conc_mM", "name"), "T/K": ("Temperatue_Celsius", "name"),
+           "T (°C)": ("Temperatue_Celsius", "name"), "time (min)": ("duration_h", "name"),
+           "Zeit (h)": ("duration_h", "name"), "Medium": ("AggressiveComponent", "name"),
+           "Methode": ("Method", "name"), "IE (%)": ("IE", "name"),
+           "Composition (wt%)": ("material_composition", "name"),
+           "medium_conc_M": ("medium_conc_M", "name"), "Temperatur [°C]": ("Temperatue_Celsius", "name")}
+
+
+def test_the_unit_and_the_wording_decide_before_a_bare_alias():
+    for h, want in MATCHED.items():
+        c = one_column(h, ("x1", "x2"))
+        assert (c["target"], c["how"]) == want, (h, c)
+    assert "medium" in one_column("Concentration of NaCl (wt%)")["reason"]
+
+
+def test_several_value_columns_are_not_assigned(dataset):
+    t = table(["SMILES", "IE EIS (%)", "IE PDP (%)", "IE WL (%)", "metal"],
+              [[BTA, "90", "88", "85", "Cu"], ["NC(N)=S", "70", "72", "60", "Fe"]])
+    p = own.propose(t, dataset.df)
+    assert "IE" not in p["mapping"] and "Method" not in p["mapping"]
+    assert all(c["target"] is None and "one row holds one value" in c["reason"] for c in p["columns"][1:4])
+    c = own.check(t, {**p["mapping"], "IE": 2}, dataset.df, own_rows=own.empty())
+    assert sum("one row can hold one value" in h and "once per method" in h for h in c["hints"]) == 1
+    one = table(["SMILES", "IE EIS (%)"], [[BTA, "90"]])
+    assert own.propose(one)["mapping"].get("IE") == 1    # a single one is the value
+
+
+def test_the_header_row_is_found_and_can_be_chosen(tmp_path, client):
+    f = tmp_path / "titled.csv"
+    f.write_text("Results of the screening 2026\n\nSMILES;IE (%);metal\nc1ccc2[nH]nnc2c1;92;Cu\nNC(N)=S;70;Fe\n",
+                 encoding="utf-8")
+    t = own.read_table(f)
+    assert t.header_row == 3 and t.columns == ["SMILES", "IE (%)", "metal"] and t.lines == [4, 5]
+    t1 = own.read_table(f, header_row=1)
+    assert t1.header_row == 1 and t1.columns[0] == "Results of the screening 2026" and t1.lines == [3, 4, 5]
+    with pytest.raises(ValueError, match="Row 2 of the file is empty"):
+        own.read_table(f, header_row=2)
+    with pytest.raises(ValueError, match="no row 9"):
+        own.read_table(f, header_row=9)
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Corrosion tests, copper, 2026"])
+    ws.merge_cells("A1:C1")
+    ws.append(["SMILES", "IE", "Year"])
+    ws.append(["CCO", 92.5, 2020])
+    wb.save(tmp_path / "m.xlsx")
+    x = own.read_table(tmp_path / "m.xlsx")
+    assert x.header_row == 2 and x.columns == ["SMILES", "IE", "Year"] and x.lines == [3]
+    assert own.read_table(tmp_path / "m.xlsx", header_row=1).columns[0] == "Corrosion tests, copper, 2026"
+    r = client.post("/api/own/read", json={"path": chosen(f)}, headers=H).json()
+    assert r["header_row"] == 3 and r["mapping"]["isomeric_SMILES"] == 0
+    r1 = client.post("/api/own/read", json={"path": str(f), "header_row": 1}, headers=H).json()
+    assert r1["header_row"] == 1 and r1["rows"] == 3
+    # the same file read again replaces its earlier table in memory
+    assert client.post("/api/own/check", json={"token": r["token"], "mapping": {}}, headers=H).status_code == 410
+    assert client.post("/api/own/check", json={"token": r1["token"], "mapping": {}}, headers=H).status_code == 200
+    assert client.post("/api/own/read", json={"path": str(f), "header_row": 0}, headers=H).status_code == 422
+
+
+def test_a_hidden_first_sheet_is_not_the_default(tmp_path):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "lookup"
+    ws.append(["a", "b"])
+    ws.append(["1", "2"])
+    ws.sheet_state = "hidden"
+    wb.create_sheet("data").append(["SMILES", "IE"])
+    wb["data"].append(["CCO", 50])
+    wb.save(tmp_path / "h.xlsx")
+    t = own.read_table(tmp_path / "h.xlsx")
+    assert t.sheet == "data" and t.sheets == ["lookup", "data"] and t.columns == ["SMILES", "IE"]
+    assert own.read_table(tmp_path / "h.xlsx", sheet="lookup").columns == ["a", "b"]
+
+
+def test_tables_in_memory_are_bounded_by_cells():
+    small = table(["a", "b"], [["1", "2"]] * 30)          # 60 cells
+    tabs = own.Tables(size=4, cells=100)
+    a = tabs.put(small)
+    b = tabs.put(small)
+    assert tabs.get(a) is None and tabs.get(b) is not None          # 120 cells > 100: the older one goes
+    big = table(["a"] * 5, [["1"] * 5] * 40)                        # 200 cells: kept alone
+    c = tabs.put(big)
+    assert tabs.get(b) is None and tabs.get(c) is not None
+    k1 = tabs.put(small, key="f")
+    k2 = tabs.put(small, key="f")
+    assert tabs.get(k1) is None and tabs.get(k2) is not None
+    assert own.CACHE_CELLS == 5_000_000 and routes_own.TABLES.cells == own.CACHE_CELLS
+
+
+def test_export_writes_exactly_the_chosen_path_or_refuses(dataset, tmp_path):
+    own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    tmp_path = tmp_path / "out"
+    tmp_path.mkdir()
+    (tmp_path / "exp.csv").write_text("keep me", encoding="utf-8")
+    for name in ("exp.txt", "exp", "exp.xls"):
+        with pytest.raises(ValueError, match="nothing was written"):
+            own.export(tmp_path / name)
+    assert (tmp_path / "exp.csv").read_text(encoding="utf-8") == "keep me"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["exp.csv"]
+    p = own.export(tmp_path / "Exp.CSV")
+    assert p == tmp_path / "Exp.CSV" and pd.read_csv(p)["IE"].tolist() == [92.0]
+
+
+def test_the_cache_of_harmonised_rows_follows_the_release(dataset, monkeypatch):
+    t = table(["SMILES", "IE"], [[BTA, "92"]])
+    m = {"isomeric_SMILES": 0, "IE": 1}
+    calls = []
+    real = own.harmonise
+    monkeypatch.setattr(own, "harmonise", lambda items, rows=None: calls.append(1) or real(items, rows))
+    cache = {}
+    own.Prepared(t, m, dataset.df, cache, release_key="sha-a")
+    own.Prepared(t, m, dataset.df, cache, release_key="sha-a")
+    assert len(calls) == 1
+    own.Prepared(t, m, dataset.df, cache, release_key="sha-b")     # another data file: harmonised again
+    assert len(calls) == 2
+    other = dataset.df.copy()
+    own.Prepared(t, m, other, cache)                                # no key: the frame itself decides
+    own.Prepared(t, m, other, cache)
+    assert len(calls) == 3
+    own.Prepared(t, m, other.copy(), cache)
+    assert len(calls) == 4
+
+
+def test_the_ie_tolerance_and_the_significant_figures_boundaries(dataset):
+    # the release row 0001-00: BTA on Cu, NaCl 0.6 M, 1 mM, 25 C, 24 h, impedance, IE 92
+    def kinds(r):
+        t = table(COLS, [r])
+        c = own.check(t, own.propose(t, dataset.df)["mapping"], dataset.df, own_rows=own.empty())
+        return c["duplicates"]["release"]["count"], c["repeats"]["release"]["count"]
+    assert kinds(row("92.5")) == (1, 0)                  # 0.5 points apart: the same value
+    assert kinds(row("91.5")) == (1, 0)
+    assert kinds(row("92.6")) == (0, 1)                  # 0.6 points: another value, a repeat
+    assert kinds(row("92", conc="1.004")) == (1, 0)      # 1.004 -> 1.00 (3 significant figures): the same
+    assert kinds(row("92", conc="1.006")) == (0, 0)      # 1.006 -> 1.01: another concentration
+
+
+def test_adding_20000_rows_takes_seconds(dataset):
+    """Speed guard (generous: about 1.3 s here, 18.6 s before the fix of the quadratic step in add)."""
+    import time
+    n = own.MAX_ROWS
+    smi = [BTA, "NC(N)=S", "CCO", "CCN", "c1ccccc1O"]
+    rows = [[smi[i % 5], f"{(i * 7) % 1000 / 10:.1f}", "Cu", "NaCl", "0.6", str(1 + i % 3), "25", "24", "impedance"]
+            for i in range(n)]
+    t = table(["SMILES", "IE", "metal", "medium_family", "medium_conc_M", "conc_mM", "T", "h", "method"], rows)
+    m = {"isomeric_SMILES": 0, "IE": 1, "BaseMaterial": 2, "medium_family": 3, "medium_conc_M": 4, "conc_mM": 5,
+         "Temperatue_Celsius": 6, "duration_h": 7, "Method": 8}
+    cache = {}
+    own.check(t, m, dataset.df, cache=cache)
+    t0 = time.perf_counter()
+    a = own.add(t, m, dataset.df, skip_duplicates=False, cache=cache)
+    assert a["added"] == n and time.perf_counter() - t0 < 10

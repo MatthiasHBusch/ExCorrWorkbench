@@ -4,6 +4,8 @@
          max-width: 980px; }
 .intro p { margin: 4px 0; }
 .intro .folder { word-break: break-all; }
+.intro .kept { margin-top: 6px; }
+input.rownum { width: 4.5em; }
 
 .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
 .legend .key { display: inline-block; padding: 0 7px; border-radius: 3px; border: 1px solid var(--line); }

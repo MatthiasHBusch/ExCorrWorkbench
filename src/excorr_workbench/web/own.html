@@ -25,6 +25,8 @@
   <p class="actions">
     <button id="o-load" class="primary" title="a CSV, Excel or parquet table with one measurement per row">Load a table…</button>
     <span id="o-sheet-box" hidden><label class="small">sheet <select id="o-sheet"></select></label></span>
+    <span id="o-head-box" hidden><label class="small" title="the row of the file that holds the column names; the rows above it are not read">column names in row
+      <input type="number" id="o-head" min="1" step="1" class="rownum"></label></span>
     <span id="o-file" class="small muted"></span>
   </p>
   <div id="msg" aria-live="polite"></div>
