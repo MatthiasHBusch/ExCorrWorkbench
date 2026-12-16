@@ -2,14 +2,17 @@
 checking and adding them to the store on this computer, listing, removing and exporting them. Thin: the work is done
 by own.py. A table read here is kept in memory under a token (own.Tables), so check and add do not read the file
 again; an unknown, expired or replaced token answers 410, and the page reads the file again. A store file another
-program holds answers 503 (own.StoreUnavailable: nothing was changed)."""
+program holds answers 503 (own.StoreUnavailable: nothing was changed). Sending to the authors: /send/prepare writes
+the attachment into the outbox folder, /send/open opens a mail in the user's own mail program (mailer.open_mail;
+the address is own.CONTACT_EMAIL, never taken from the request; the file only by its name in the outbox); nothing is
+sent by the workbench itself."""
 import contextlib
 import pathlib
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import files, own
+from . import __version__, files, mailer, own
 from .data import Dataset
 from .deps import dataset
 from .prediction import clean
@@ -171,3 +174,62 @@ def export(q: ExportQ):
         raise HTTPException(400, str(e)) from None
     except OSError as e:
         raise HTTPException(400, f"The file cannot be written: {e}") from None
+
+
+# ---- sending the samples to the authors: a mail prepared in the user's own mail program ----
+class PrepareQ(BaseModel):
+    batches: list[str] | None = None                    # imports to send; None: all samples
+    anonymous: bool = False                             # leave out the labels and file names of the imports
+
+
+class OpenQ(BaseModel):
+    file: str = Field(max_length=200)                   # a name of the outbox, no folder
+    subject: str = Field(max_length=500)
+    body: str = Field(max_length=20000)
+
+
+@router.post("/send/prepare")
+def send_prepare(q: PrepareQ, ds: Dataset = Depends(dataset)):
+    try:
+        with _store():
+            return clean(own.prepare_send(q.batches, q.anonymous, version=__version__, build=ds.sha256[:12]))
+    except KeyError as e:
+        raise HTTPException(404, f"No import {e.args[0]!r}.") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except OSError as e:
+        raise HTTPException(500, f"The file for the mail cannot be written: {e}") from None
+
+
+@router.post("/send/open")
+def send_open(q: OpenQ):
+    try:
+        path = own.outbox_file(q.file)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except KeyError:
+        raise HTTPException(404, f"There is no file {q.file!r} in the outbox (deleted?): prepare the mail "
+                                 "again.") from None
+    try:
+        res = mailer.open_mail(own.CONTACT_EMAIL, own.CONTACT_NAME, q.subject, q.body, path)
+    except mailer.MailError as e:
+        raise HTTPException(502, str(e)) from None
+    return {**res, "file": path.name, "folder": str(path.parent), "to": own.CONTACT_EMAIL}
+
+
+@router.get("/outbox")
+def outbox_list():
+    return {"folder": str(own.outbox_dir()), "files": own.outbox(), "keep": own.OUTBOX_KEEP}
+
+
+@router.delete("/outbox/{name}")
+def outbox_delete(name: str):
+    try:
+        own.delete_outbox(name)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except KeyError:
+        raise HTTPException(404, f"There is no file {name!r} in the outbox.") from None
+    except OSError as e:
+        raise HTTPException(409, f"The file cannot be deleted (open in another program?): {e}") from None
+    return outbox_list()

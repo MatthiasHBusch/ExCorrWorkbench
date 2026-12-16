@@ -71,15 +71,21 @@
       "ExCorr 2.0, check what will be added, then add them. The values are read the way the prediction reads a " +
       "query (medium, concentration, material), so that they can be compared with the measured data.</p>" +
       "<p><b>Your samples are stored on this computer only</b>, in the folder " +
-      '<span class="mono folder">' + esc(ST.folder) + "</span>, and nothing is sent anywhere. They are kept apart " +
+      '<span class="mono folder">' + esc(ST.folder) + "</span>. Nothing leaves this computer unless you send the " +
+      "mail this page prepares for you (below). They are kept apart " +
       "from ExCorr 2.0 and never written into its data file. " +
       'They also appear in the <a href="index.html">data view</a> and on the <a href="map.html">map</a>, marked as ' +
       "yours (the switch “show my samples” there hides them). " + '<span id="o-train"></span></p>' +   // stage 2
       '<div id="o-kept" class="kept"></div>' +
-      "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. If you want to share yours, " +
-      "export them and send the exported file to the authors of ExCorr 2.0 (see the paper or the repository). " +
-      '<button id="o-export">Export for sending…</button></p>';
+      "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. " +
+      '<button id="o-send">Send to the authors…</button> prepares a mail to them in your own mail program, with ' +
+      "your usable samples attached as an Excel file in the column names of ExCorr 2.0; the page first shows what " +
+      "will be attached. You see the mail in your mail program and send it yourself, or close it: the workbench " +
+      "sends nothing by itself. One import alone: “send…” in the list below. " +
+      '<button id="o-export">Export…</button> writes all samples to a file you choose.</p>';
     document.getElementById("o-export").onclick = exportAll;
+    document.getElementById("o-send").onclick = function () { openSend(null); };
+    loadOutbox();
     renderKept(ST.kept);
     loadTraining();
   }
@@ -683,6 +689,8 @@
           '<td class="num" title="' + esc("rows in the file: " + (b.rows_in_file != null ? b.rows_in_file : "?") + skipped) +
           '">' + esc(b.stored) + "</td><td class=\"nowrap\">" +
           '<button data-show="' + esc(b.id) + '">' + (openBatch === b.id ? "hide" : "show") + "</button> " +
+          '<button data-send="' + esc(b.id) + '" title="prepare a mail to the authors with the samples of this ' +
+          'import">send…</button> ' +
           '<button data-del="' + esc(b.id) + '"' + (sureDel === b.id ? ' class="sure"' : "") + ">" +
           (sureDel === b.id ? "Remove " + esc(b.stored) + " samples?" : "remove") + "</button></td></tr>";
       }).join("") + "</tbody></table>" +
@@ -696,6 +704,9 @@
         renderBatches(total);
         showRows();
       };
+    });
+    Array.prototype.forEach.call(el.querySelectorAll("button[data-send]"), function (btn) {
+      btn.onclick = function () { openSend([btn.getAttribute("data-send")]); };
     });
     Array.prototype.forEach.call(el.querySelectorAll("button[data-del]"), function (btn) {
       btn.onclick = function () {
@@ -749,6 +760,136 @@
       document.getElementById("r-prev").onclick = function () { rowsOffset = Math.max(0, rowsOffset - PAGE); showRows(); };
       document.getElementById("r-next").onclick = function () { rowsOffset += PAGE; showRows(); };
     }).catch(function (e) { message(e.message, true); });
+  }
+
+  /* ---------------------------------------------------------------- sending to the authors */
+  var SEND = null;          // /own/send/prepare's answer shown in the panel; SEND.opened after the mail was opened
+
+  function openSend(batchIds) {
+    prepareSend(batchIds, false, null);
+  }
+
+  /* keep: {subject, body} the user wrote (kept when the attachment is written again) */
+  function prepareSend(batchIds, anonymous, keep) {
+    var old = SEND;
+    var box = document.getElementById("sendview");
+    box.hidden = false;
+    box.innerHTML = '<p class="busy small muted">writing the file for the mail…</p>';
+    call("own/send/prepare", { batches: batchIds, anonymous: !!anonymous }).then(function (r) {
+      if (old && !old.opened && old.file !== r.file) dropFile(old.file);
+      r.batchIds = batchIds;
+      SEND = r;
+      renderSend(keep);
+      renderOutbox(r.outbox, r.folder);
+      box.scrollIntoView({ block: "nearest" });
+    }).catch(function (e) {
+      box.innerHTML = '<p class="warn">' + esc(e.message) + '</p><p><button id="s-cancel">Close</button></p>';
+      document.getElementById("s-cancel").onclick = closeSend;
+    });
+  }
+
+  function renderSend(keep) {
+    var r = SEND, box = document.getElementById("sendview");
+    var left = r.left_out.length ? " " + plural(r.selected - r.samples, "sample") + " left out: " +
+      r.left_out.map(function (x) { return esc(x.reason) + " (" + esc(x.count) + ")"; }).join(", ") +
+      " (only samples with a readable structure and a value are attached)." : "";
+    box.innerHTML = "<h2>Send to the authors" + (r.batches ? ": one import" : ": all your samples") + "</h2>" +
+      "<p>To: <b>" + esc(r.to_name) + "</b> &lt;" + esc(r.to) + "&gt;</p>" +
+      "<p>Attached: " + '<span class="mono">' + esc(r.file) + "</span> with " + plural(r.samples, "sample") +
+      (r.selected !== r.samples ? " of " + esc(r.selected) : "") + "." + left + ' The file is in the folder ' +
+      '<span class="mono folder">' + esc(r.folder) + "</span>.</p>" +
+      '<p class="small">The columns carry the names of ExCorr 2.0. Along with the values go: ' + esc(r.bookkeeping) +
+      ". The folders of your original files are not included. The first rows:</p>" +
+      '<div class="mwrap"><table class="mtab"><thead><tr>' + r.columns.map(function (c) {
+        return '<th class="cname">' + esc(c) + "</th>";
+      }).join("") + "</tr></thead><tbody>" + r.rows.map(function (row) {
+        return "<tr>" + row.map(function (v) {
+          var t = v == null ? "" : String(v);
+          return '<td title="' + esc(t) + '">' + esc(t) + "</td>";
+        }).join("") + "</tr>";
+      }).join("") + "</tbody></table></div>" +
+      '<p><label><input type="checkbox" id="s-anon"' + (r.anonymous ? " checked" : "") + "> leave out the labels " +
+      "and file names of my imports</label></p>" +
+      '<label class="block small" for="s-subject">Subject</label><input type="text" id="s-subject" class="subject" ' +
+      'maxlength="500">' +
+      '<label class="block small" for="s-body">Text of the mail (fill in the lines; you can change it here and in ' +
+      "your mail program)</label>" + '<textarea id="s-body" rows="13" maxlength="20000"></textarea>' +
+      '<p class="small muted">The button opens the mail in your mail program, with the file attached where the ' +
+      "mail program allows it. Nothing is sent until you send it there.</p>" +
+      '<p class="actions"><button id="s-open" class="primary">Open the mail in my mail program</button> ' +
+      '<button id="s-cancel">' + (r.opened ? "Close" : "Cancel") + "</button></p>" +
+      '<div id="s-result" aria-live="polite"></div>';
+    document.getElementById("s-subject").value = keep ? keep.subject : r.subject;
+    document.getElementById("s-body").value = keep ? keep.body : r.body;
+    document.getElementById("s-anon").onchange = function () {
+      prepareSend(SEND.batchIds, this.checked, { subject: document.getElementById("s-subject").value,
+        body: document.getElementById("s-body").value });
+    };
+    document.getElementById("s-open").onclick = openMail;
+    document.getElementById("s-cancel").onclick = closeSend;
+  }
+
+  function openMail() {
+    if (!SEND) return;
+    var b = document.getElementById("s-open"), out = document.getElementById("s-result");
+    b.disabled = true;
+    out.innerHTML = '<p class="busy small muted">opening your mail program…</p>';
+    call("own/send/open", { file: SEND.file, subject: document.getElementById("s-subject").value,
+      body: document.getElementById("s-body").value }).then(function (r) {
+      SEND.opened = true;
+      b.disabled = false;
+      document.getElementById("s-cancel").textContent = "Close";
+      out.innerHTML = '<p class="' + (r.attached ? "small" : "warn") + '">' + esc(r.message) + "</p>" +
+        (r.attached ? "" : '<p class="small">The file: <span class="mono">' + esc(r.folder) + "</span>" +
+          '<span class="mono">' + esc(sepOf(r.folder) + r.file) + "</span></p>");
+      loadOutbox();
+    }).catch(function (e) {
+      b.disabled = false;
+      out.innerHTML = '<p class="warn">' + esc(e.message) + "</p>";
+    });
+  }
+
+  function sepOf(folder) { return String(folder).indexOf("\\") >= 0 ? "\\" : "/"; }
+
+  function closeSend() {
+    if (SEND && !SEND.opened) dropFile(SEND.file);              // never opened in a mail: not kept
+    SEND = null;
+    var box = document.getElementById("sendview");
+    box.hidden = true;
+    box.innerHTML = "";
+  }
+
+  function dropFile(name) {
+    return call("own/outbox/" + encodeURIComponent(name), undefined, "DELETE").then(function (r) {
+      renderOutbox(r.files, r.folder);
+    }).catch(function () { /* stays in the list */ });
+  }
+
+  function loadOutbox() {
+    return EXR.api("own/outbox").then(function (r) { renderOutbox(r.files, r.folder, r.keep); })
+      .catch(function () { /* the list stays as it is */ });
+  }
+
+  function renderOutbox(list, folder, keep) {
+    var el = document.getElementById("outbox");
+    if (!el) return;
+    if (!list || !list.length) { el.innerHTML = ""; return; }
+    el.innerHTML = "<h3>Files prepared for mails</h3>" + '<p class="small muted">In the folder <span class="mono">' +
+      esc(folder) + "</span>; the " + esc(keep || 20) + " newest are kept.</p>" +
+      '<table class="plain"><thead><tr><th>file</th><th>written</th><th class="num">size</th><th></th></tr></thead><tbody>' +
+      list.map(function (f) {
+        return '<tr><td class="mono">' + esc(f.name) + '</td><td class="nowrap">' +
+          esc(String(f.date || "").replace("T", " ")) + '</td><td class="num">' +
+          esc(Math.max(1, Math.round(f.bytes / 1024)) + " kB") + '</td><td><button data-drop="' + esc(f.name) +
+          '">delete</button></td></tr>';
+      }).join("") + "</tbody></table>";
+    Array.prototype.forEach.call(el.querySelectorAll("button[data-drop]"), function (btn) {
+      btn.onclick = function () {
+        var name = btn.getAttribute("data-drop");
+        if (SEND && SEND.file === name) SEND.opened = true;     // the panel's file: not deleted twice
+        dropFile(name);
+      };
+    });
   }
 
   function exportAll() {

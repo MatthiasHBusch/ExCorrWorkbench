@@ -17,8 +17,14 @@ BTA = "c1ccc2[nH]nnc2c1"
 
 
 @pytest.fixture(autouse=True)
-def folders(config_dir):
-    """Every test with its own data folder (and so its own store)."""
+def folders(config_dir, monkeypatch):
+    """Every test with its own data folder (and so its own store); no test reaches a mail program or a window."""
+    from excorr_workbench import mailer
+
+    def never(*a, **k):
+        raise AssertionError("a test reached a real call of the operating system")
+    for name in ("_spawn", "_open_url", "_reveal", "_which"):
+        monkeypatch.setattr(mailer, name, never)
     yield config_dir
     files._CHOSEN.clear()
 
@@ -669,3 +675,79 @@ def test_a_metal_symbol_in_the_material_column_is_the_base_metal(dataset):
     t2 = table(["SMILES", "IE", "Material", "metal"], [[BTA, "70", "Pt", "Fe"]])
     q = own.Prepared(t2, {"isomeric_SMILES": 0, "IE": 1, "Alloy": 2, "BaseMaterial": 3}, dataset.df).q
     assert q["BaseMaterial"].tolist() == ["Fe"] and q["Alloy"].tolist() == ["Pt"]
+
+
+# =============================================================================================== sending to the authors
+@pytest.fixture()
+def no_mail(monkeypatch):
+    """Nothing may reach the operating system; open_mail is replaced by a recorder."""
+    from excorr_workbench import mailer
+
+    def never(*a, **k):
+        raise AssertionError("a test reached a real call of the operating system")
+    for name in ("_spawn", "_open_url", "_reveal", "_which"):
+        monkeypatch.setattr(mailer, name, never)
+    calls = []
+
+    def fake(to, name, subject, body, attachment):
+        calls.append({"to": to, "name": name, "subject": subject, "body": body, "attachment": attachment})
+        return {"method": "mapi", "attached": True, "shortened": False, "tried": [], "message": "shown"}
+    monkeypatch.setattr(mailer, "open_mail", fake)
+    return calls
+
+
+def test_sending_prepares_the_attachment_and_opens_the_mail(client, dataset, no_mail):
+    t = table(["SMILES", "IE", "name"], [[BTA, "92", "=cmd"], ["NC(N)=S", "70", "TU"], ["CCO", "50", "eth"]],
+              name="lab.csv")
+    a = own.add(t, {"isomeric_SMILES": 0, "IE": 1, "IUPAC": 2}, dataset.df, label="my screening")
+    s = own.samples()
+    s.loc[s["isomeric_SMILES"] == "CCO", "IE"] = np.nan                # a stored sample without a value: left out
+    own._write_samples(s)
+    r = client.post("/api/own/send/prepare", json={"batches": None, "anonymous": False}, headers=H)
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert p["samples"] == 2 and p["selected"] == 3 and p["left_out"] == [{"reason": "no value", "count": 1}]
+    assert p["to"] == own.CONTACT_EMAIL == "matthias.busch@tuhh.de"
+    assert p["subject"] == "Data for ExCorr: 2 measurements"
+    assert "attached are 2 measurements of inhibition efficiency in the column names of ExCorr 2.0" in p["body"]
+    assert "CC BY 4.0: yes / no" in p["body"] and "unpublished" in p["body"]
+    f = own.outbox_dir() / p["file"]
+    assert f.is_file() and own.OUTBOX_NAME.match(p["file"]) and p["folder"] == str(own.outbox_dir())
+    x = pd.read_excel(f, dtype=str, keep_default_na=False)
+    assert "isomeric_SMILES" in x.columns and "Temperatue_Celsius" in x.columns and len(x) == 2
+    assert set(x["batch_label"]) == {"my screening"} and set(x["file"]) == {"lab.csv"}
+    assert x["IUPAC"].tolist()[0] == "'=cmd"                         # the formula guard
+    assert p["columns"] == list(x.columns) and len(p["rows"]) == 2
+    an = client.post("/api/own/send/prepare", json={"anonymous": True, "batches": [a["batch"]["id"]]}, headers=H).json()
+    xa = pd.read_excel(own.outbox_dir() / an["file"], dtype=str, keep_default_na=False)
+    assert set(xa["batch_label"]) == {""} and set(xa["file"]) == {""} and an["file"] != p["file"]
+    assert client.post("/api/own/send/prepare", json={"batches": ["nope"]}, headers=H).status_code == 404
+    # opening: the address is never the client's, the file only by its name in the outbox
+    o = client.post("/api/own/send/open", json={"file": p["file"], "subject": "S \"ä\" & %", "body": "B\nx",
+                                                "to": "evil@example.com"}, headers=H)
+    assert o.status_code == 200 and o.json()["method"] == "mapi"
+    assert no_mail == [{"to": "matthias.busch@tuhh.de", "name": own.CONTACT_NAME, "subject": "S \"ä\" & %",
+                        "body": "B\nx", "attachment": f}]
+    for bad in ("../samples.parquet", str(f), "excorr2_samples_x.xlsx", "samples.parquet"):
+        assert client.post("/api/own/send/open", json={"file": bad, "subject": "", "body": ""},
+                           headers=H).status_code == 400, bad
+    assert client.post("/api/own/send/open", json={"file": "excorr2_samples_20000101-000000.xlsx", "subject": "",
+                                                    "body": ""}, headers=H).status_code == 404
+    assert client.post("/api/own/send/open", json={"file": p["file"], "subject": "", "body": ""}).status_code == 403
+    assert len(no_mail) == 1
+    # the outbox: listed, deleted one by one
+    ob = client.get("/api/own/outbox").json()
+    assert {x_["name"] for x_ in ob["files"]} == {p["file"], an["file"]} and ob["folder"] == str(own.outbox_dir())
+    assert client.delete(f"/api/own/outbox/{an['file']}").status_code == 403
+    assert client.delete(f"/api/own/outbox/{an['file']}", headers=H).json()["files"][0]["name"] == p["file"]
+    assert client.delete("/api/own/outbox/..%5Csamples.parquet", headers=H).status_code in (400, 404)
+    assert own.samples_path().is_file()
+
+
+def test_the_outbox_keeps_the_newest(dataset, monkeypatch):
+    own.add(table(["SMILES", "IE"], [[BTA, "92"]]), {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
+    monkeypatch.setattr(own, "OUTBOX_KEEP", 2)
+    names = [own.prepare_send()["file"] for _ in range(4)]
+    assert [x["name"] for x in own.outbox()] == names[::-1][:2]
+    with pytest.raises(ValueError, match="no sample to send"):
+        own.prepare_send(batch_ids=[])
