@@ -70,9 +70,12 @@ predicted value first) or a balance of the two, and propose a batch; enter the m
 they are used for the next batch. Each pick is treated as if it had been measured at its predicted value (a
 placeholder, never stored as data), which lowers the uncertainty of its neighbours and so spreads exploration; for
 exploitation, a candidate too similar to a pick of the batch (Tanimoto above a limit, 0.7 by default) is skipped, and
-in every strategy a stereoisomer of a pick or of an open proposal is skipped. Measured values are accepted from IE
--10,000 % to 100 %. The section Evaluation compares each measured proposal with the prediction stored when it was
-proposed, per batch and over all batches, as a table and as plots; it shows how far the predictions were off here, not
+in every strategy a candidate with the same parent structure as a pick or an open proposal (a salt form or a
+stereoisomer) is skipped, so a batch can come out shorter than asked; the message says how many each rule skipped.
+Measured values are accepted from IE -10,000 % to 100 %. The section Evaluation compares each measured proposal with
+the prediction stored when it was proposed, which comes from the model fitted on measured data only (no
+placeholder), per batch and over all batches, as a table and as plots; the errors are set beside the SD expected for
+a new measurement (model uncertainty plus measurement scatter). It shows how far the predictions were off here, not
 how good they will be for the next batch. Before relying on the uncertainty, run the
 uncertainty check of that page on a subset of ExCorr 2.0 close to your system: it shows whether the predicted
 uncertainty ordered the actual errors there.

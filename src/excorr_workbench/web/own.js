@@ -846,9 +846,9 @@
       (r.selected !== r.samples ? " of " + esc(r.selected) : "") + "." + left + ' The file is in the folder ' +
       '<span class="mono folder">' + esc(r.folder) + "</span>.</p>" +
       '<p class="small">The columns carry the names of ExCorr 2.0. Along with the values go: ' + esc(r.bookkeeping) +
-      ". The folders of your original files are not included." + (r.anonymous ? " Left out as you chose: the " +
-      "columns " + esc((r.emptied || []).join(", ")) + " are empty" + (r.anonymous_text ? "; left out: " +
-      esc(r.anonymous_text.emptied) + "; kept: " + esc(r.anonymous_text.kept) : "") + "." : "") +
+      ". The folders of your original files are not included." + (r.anonymous ? " Left out as you chose: " +
+      (r.anonymous_text ? esc(r.anonymous_text.emptied) + ". Kept: " + esc(r.anonymous_text.kept) :
+        "the columns " + esc((r.emptied || []).join(", ")) + " are empty") + "." : "") +
       " The first rows:</p>" +
       '<div class="mwrap"><table class="mtab"><thead><tr>' + r.columns.map(function (c) {
         return '<th class="cname">' + esc(c) + "</th>";
@@ -902,6 +902,13 @@
     out.innerHTML = '<p class="busy small muted">opening your mail program…</p>';
     call("own/send/open", { file: SEND.file, subject: document.getElementById("s-subject").value,
       body: document.getElementById("s-body").value }).then(function (r) {
+      if (r.method === "none") {                               // opening is switched off: nothing was opened
+        SEND.state = "idle";
+        setSendBusy(false);
+        out.innerHTML = '<p class="warn">' + esc(r.message) + "</p>";
+        loadOutbox();
+        return;
+      }
       SEND.state = "opened";
       setSendBusy(false);
       document.getElementById("s-open").disabled = true;      // one draft per click; "open it again" for another

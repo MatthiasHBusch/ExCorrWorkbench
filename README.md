@@ -210,9 +210,15 @@ use it through MCP.
   and open proposals of earlier rounds count as placeholders too. A placeholder lowers the uncertainty of its
   neighbours, which spreads exploration and balanced batches; it does not change predicted values, so exploitation
   skips a candidate whose Tanimoto to a pick of the batch is above a limit (a setting, default 0.7; 1 switches it
-  off). In every strategy a stereoisomer (same first InChIKey block) of a pick or of an open proposal is skipped.
-  While a ranking runs, the goal, target conditions, pool and ranking settings cannot be changed; a ranking whose
-  campaign changed anyway stores nothing. Placeholders are never data: they are never stored
+  off). In every strategy a candidate with the same parent structure (first InChIKey block of the largest fragment:
+  salt forms and stereoisomers count as one) as a pick or an open proposal is skipped; a batch can therefore come out
+  shorter than asked, and the message and the round record say how many each rule skipped. While a ranking runs, the
+  goal, target conditions, pool, ranking settings, *restore* and the measured-already flags cannot be changed (a value
+  sent again unchanged is accepted); a ranking whose campaign changed anyway stores nothing, and a pick whose
+  structure got a result or an open proposal meanwhile is dropped (said in the message). The prediction stored with
+  a proposal comes from the ranking model fitted on measured data only (no placeholder of its batch or of open
+  proposals); the values the ranking used after the placeholders are stored beside it (`rank_IP`, `rank_sd`, the
+  score at the pick). Placeholders are never data: they are never stored
   in your samples, never exported as measurements and never part of the training set of Predict. The ranking runs as
   a background job with progress and can be cancelled; measured on ExCorr 2.0 (16 logical CPUs) a batch of 5 from a
   pool of 1,000 took about 50 s with the GP (a GP fit, 17 s for the pool, 4 s per pick).
@@ -227,11 +233,16 @@ use it through MCP.
   import (label = campaign name, origin `campaign:<id>`) through the duplicate check of *Your data*; they are then
   counted through your samples, not twice, as long as your samples hold them (after the import is removed there,
   they count in the campaign again and can be added again). *Export* writes the measured results as .csv or .xlsx.
-- Evaluation: every measured proposal is compared with the prediction stored when it was proposed (mean, SD and,
-  for new proposals, the 90 % interval), per round and over all rounds (bias, mean absolute error, RMSE, the share
-  inside the interval, the rank correlation from four values on, the best value so far), with a plot of predicted and
-  measured values by batch and one of the error beside the stated SD; results for structures that were not proposed
-  have no prediction and are left out. *Export the evaluation* writes the measured proposals and the per-round table.
+- Evaluation: every measured proposal is compared with the prediction stored when it was proposed (mean, the
+  model's SD without the measurement scatter and, for newer proposals, the 90 % interval for a new measurement), per
+  round and over all rounds (bias, mean absolute error, RMSE, the share inside the interval, the rank correlation
+  from four values on, the best value so far), with a plot of predicted and measured values by batch and one of the
+  error beside the expected SD of a measurement (model uncertainty plus measurement scatter; stored, or (hi - lo) /
+  (2 x 1.645) of the stored interval; proposals without either are left out of that plot and counted). Proposals
+  stored before predictions came from measured data only are marked "prediction stored with placeholders" (picks
+  after the first of a batch, or with open proposals). Results for structures that were not proposed have no
+  prediction and are left out. *Export the evaluation* writes the measured proposals (.csv: one file) and, as .xlsx,
+  also the per-round table as a second sheet.
 - Uncertainty check: the rows of a filtered subset of ExCorr 2.0 (at most 5,000) are held out by paper in 5 folds
   (fewer with fewer papers; at least two papers), each predicted by the ranking model fitted on all other training
   rows; shown are rows, papers, coverage of the 90 % interval, the mean absolute error by fifth of the uncertainty and

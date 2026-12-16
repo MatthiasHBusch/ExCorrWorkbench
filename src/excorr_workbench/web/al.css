@@ -21,6 +21,7 @@ table.al th, table.al td { border-bottom: 1px solid var(--line2); padding: 3px 6
 table.al th { background: #fafafa; font-weight: 600; font-size: 12px; white-space: nowrap; }
 table.al td.smi { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 table.al td.num, table.al th.num { text-align: right; white-space: nowrap; }
+table.al td.meas { white-space: nowrap; }
 table.al input[type=text] { width: 70px; font-size: 12px; padding: 1px 4px; }
 table.al tr.hl td { background: var(--sel); }
 .round { margin: 10px 0 16px; }

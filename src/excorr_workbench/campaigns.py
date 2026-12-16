@@ -30,9 +30,18 @@ campaign.json (FORMAT 1)
      "pool": {"source": "table" | "excorr" | "subset" | null, "filters", "file", "sheet", "built_at", "size",
               "left_out": [{"row", "smiles", "reason"}], "left_out_count", "measured_from"},
      "rounds": [{"round", "created_at", "strategy", "k", "model", "batch_size", "goal", "training", "placeholders_open",
-                 "placeholder_method", "pool_ranked", "eligible", "seconds"}],
-     "proposals": [{"id", "round", "rank", "key", "smiles", "name", "cas", "predicted_IP", "predicted_sd", "score",
+                 "placeholder_method", "pool_ranked", "eligible", "seconds", "skipped": {"open_proposal",
+                 "same_structure", "similar"}, "similarity", "dropped": [{"key", "smiles", "name", "reason"}],
+                 "proposed"}],
+     "proposals": [{"id", "round", "rank", "key", "smiles", "name", "cas", "skeleton", "predicted_IP", "predicted_sd",
+                    "predicted_sd_new", "predicted_lo", "predicted_hi", "prediction_from", "rank_IP", "rank_sd", "score",
                     "strategy", "state": "open" | "measured" | "not_measured", "placeholder": bool, "result"}],
+        predicted_*: the prediction stored with the proposal and compared with its measured value later: from the
+        ranking model fitted on MEASURED data only (no placeholder of its batch, none of open proposals;
+        prediction_from "measured"); predicted_sd is the model's SD (GP latent SD, member SD of the paper's model:
+        without the measurement scatter), predicted_sd_new the SD expected for a new measurement (with it) and
+        predicted_lo / _hi its 90 % interval. rank_IP, rank_sd, score: what the ranking used at the pick, after the
+        placeholders. Proposals stored before prediction_from existed took predicted_* after the placeholders.
      "results": [{"id", "key", "smiles", "name", "cas", "proposal", "round", "strategy", "score", "predicted_IP",
                   "predicted_sd", "IE", "IP", "entered_as", "value_given", "measured_at", "changed_at", "transferred"}],
      "next_result": int}
@@ -118,6 +127,8 @@ FIT_S = {"gp": 12.0, "compact": 190.0}
 CHECK_FIT_S = {"gp": 25.0, "compact": 190.0}   # per fold of the uncertainty check (measured: 146 s for 5 GP folds)
 PREDICT_S = {"gp": 0.018, "compact": 0.002}
 GP_FIXED_FIT_S = 3.0
+Z90 = 1.6448536269514722       # half-width of a normal 90 % interval in SDs: SD for a new measurement from a stored
+                               # interval = (hi - lo) / (2 Z90)
 _LOCK = threading.RLock()
 
 
@@ -323,22 +334,46 @@ def _problem(obj, cid: str) -> str:
     if not isinstance(pool.get("size", 0) or 0, int) or not isinstance(pool.get("left_out", []), list):
         return "the pool's record has wrong types"
     num = (int, float, type(None))
+
+    def isnum(v):
+        return isinstance(v, num) and not isinstance(v, bool)
+
+    def isint(v, none=False):
+        return (none and v is None) or (isinstance(v, int) and not isinstance(v, bool))
+
+    def istext(v):
+        return v is None or isinstance(v, str)
     for r in obj.get("rounds", []):
-        if not isinstance(r, dict) or not isinstance(r.get("round"), int) or isinstance(r.get("round"), bool):
+        if not isinstance(r, dict) or not isint(r.get("round")):
             return "a round is not a record with a round number"
     for p in obj.get("proposals", []):
         if not isinstance(p, dict) or not all(isinstance(p.get(k), str) for k in ("id", "key", "smiles")) or \
-                not isinstance(p.get("round"), int) or p.get("state") not in _STATES or \
-                not isinstance(p.get("predicted_IP"), num) or not isinstance(p.get("predicted_sd"), num) or \
-                not isinstance(p.get("predicted_lo"), num) or not isinstance(p.get("predicted_hi"), num):
+                not isint(p.get("round")) or not isint(p.get("rank"), none=True) or p.get("state") not in _STATES or \
+                not all(isnum(p.get(k)) for k in ("predicted_IP", "predicted_sd", "predicted_lo", "predicted_hi",
+                                                  "predicted_sd_new", "rank_IP", "rank_sd", "score")) or \
+                not istext(p.get("result")) or not all(istext(p.get(k)) for k in ("name", "cas", "skeleton")) or \
+                not isinstance(p.get("placeholder", False), bool) or \
+                (p.get("state") == "measured" and not isinstance(p.get("result"), str)):
             return "a proposal is not a record of this format"
     for r in obj.get("results", []):
         if not isinstance(r, dict) or not all(isinstance(r.get(k), str) for k in ("id", "key", "smiles")) or \
-                not isinstance(r.get("IE"), num) or not isinstance(r.get("IP"), num) or \
-                (r.get("transferred") is not None and not isinstance(r.get("transferred"), dict)):
+                not isnum(r.get("IE")) or not isnum(r.get("IP")) or not isint(r.get("round"), none=True) or \
+                not istext(r.get("proposal")) or not all(istext(r.get(k)) for k in ("name", "cas", "measured_at")) or \
+                not all(isnum(r.get(k)) for k in ("predicted_IP", "predicted_sd", "score")) or \
+                (r.get("transferred") is not None and not isinstance(r.get("transferred"), dict)) or \
+                (r.get("history") is not None and not isinstance(r.get("history"), list)):
             return "a result is not a record of this format"
-    if not isinstance(obj.get("next_result", 1), int):
+    pids = [p["id"] for p in obj.get("proposals", [])]
+    rids = [r["id"] for r in obj.get("results", [])]
+    if len(set(pids)) != len(pids):
+        return "two proposals have the same id"
+    if len(set(rids)) != len(rids):
+        return "two results have the same id"
+    if not isint(obj.get("next_result", 1)):
         return "next_result is not a number"
+    nums = [int(x[1:]) for x in rids if re.fullmatch(r"r\d{1,9}", x)]
+    if nums and obj.get("next_result", len(rids) + 1) <= max(nums):
+        return "next_result would give a result the id of an existing one"
     return ""
 
 
@@ -642,7 +677,9 @@ def delete(cid: str) -> dict:
 
 
 def restore(cid: str) -> dict:
-    """Go back to the state before the last change (campaign.prev.json); the damaged file is kept as a copy."""
+    """Go back to the state before the last change (campaign.prev.json); the damaged file is kept as a copy. Refused
+    while a ranking of the campaign runs (Busy)."""
+    _not_while_ranking(cid, "the campaign's state (restore)")
     p = folder(cid) / "campaign.json"
     prev = p.with_name("campaign.prev.json")
     if not _prev_ok(prev, cid):
@@ -667,8 +704,14 @@ def update(cid: str, name=None, goal=None, target=None, settings=None, data: Dat
     measured-already flags of the pool again (with data; else at the next ranking). While a ranking of the campaign
     runs, the goal, the target conditions and the settings the ranking reads are refused (Busy)."""
     changed_target = []
-    if goal is not None or target is not None or (settings is not None and set(settings or {}) & set(RANKING_SETTINGS)):
-        _not_while_ranking(cid, "the goal, the target conditions or the settings of the ranking")
+    if (goal is not None or target is not None or (settings is not None and set(settings or {}) & set(RANKING_SETTINGS))) \
+            and running_job(cid) is not None:
+        # a value sent again unchanged is no change: refused only what would change what the ranking reads
+        c0 = _read(cid)
+        s_new = check_settings(settings, c0["settings"]) if settings is not None else c0["settings"]
+        if (goal is not None and goal != c0["goal"]) or (target is not None and check_target(target) != c0["target"]) \
+                or any(s_new.get(k) != c0["settings"].get(k) for k in RANKING_SETTINGS):
+            _not_while_ranking(cid, "the goal, the target conditions or the settings of the ranking")
 
     def fn(c):
         if name is not None:
@@ -1019,6 +1062,8 @@ def _flags(c: dict, df: pd.DataFrame, data: Data, q: pd.DataFrame | None = None)
 
 
 def refresh_measured(cid: str, data: Data) -> dict:
+    """Mark again which candidates are measured already (the pool's flags). Refused while a ranking runs (Busy)."""
+    _not_while_ranking(cid, "the pool's measured-already flags")
     c = _read(cid)
     df = _flags(c, read_pool(cid), data)
     _write_pool(cid, df)
@@ -1510,21 +1555,53 @@ def _block(key: str) -> str:
     return key if key.startswith("smiles:") or "-" not in key else key.split("-")[0]
 
 
+def same_structure(skeleton, key) -> str:
+    """The key of the "same structure" rule of a batch: the parent structure, i.e. the first InChIKey block of the
+    largest fragment (the pool's `skeleton`, the release's inchikey_skeleton: counter-ions, the charge state and the
+    configuration do not enter, so a sodium salt, its acid and their stereoisomers share it; the key the paper's
+    splits use to keep a salt with its parent), else the first block of the candidate's own InChIKey (_block)."""
+    s = "" if skeleton is None or (isinstance(skeleton, float) and not math.isfinite(skeleton)) else str(skeleton)
+    return s if s and s not in ("nan", "None", "<NA>") else _block(key)
+
+
+def _skeleton_of(smiles: str) -> str:
+    try:
+        from .modeling import predict
+        return predict.mol_info(smiles)["inchikey_skeleton"] or ""
+    except Exception:                                      # noqa: BLE001 - an unreadable structure: no skeleton
+        return ""
+
+
+def _structure_of(rec: dict, by_key: dict | None = None) -> str:
+    """same_structure of a proposal or result: stored with it (`skeleton`), else the pool's (by_key: key -> rule key),
+    else computed from its SMILES."""
+    if rec.get("skeleton"):
+        return same_structure(rec["skeleton"], rec.get("key"))
+    if by_key and rec.get("key") in by_key:
+        return by_key[rec["key"]]
+    return same_structure(_skeleton_of(rec.get("smiles") or ""), rec.get("key"))
+
+
 def build_batch(mean, sd, ranker, n: int, strategy: str, k: float, goal: str, eligible, progress=None,
-                blocks=None, blocked=None, fps=None, similarity: float = 1.0) -> list[dict]:
+                blocks=None, blocked=None, fps=None, similarity: float = 1.0, stats: dict | None = None) -> list[dict]:
     """Pick n candidates one at a time: after each pick the ranker takes the candidate as a placeholder with its
     predicted value (ranker.place) and returns the new mean and SD of all candidates; the next pick is taken from
     those. eligible: mask of candidates that may be picked. Ties: the lower position first.
-    Diversity, in every strategy: a candidate whose block (blocks, _block: first InChIKey block) equals that of a pick
-    of this batch or one of `blocked` (the open proposals) is skipped. For exploitation, whose score ignores the
+    Diversity, in every strategy: a candidate whose block (blocks: same_structure, the parent structure) equals that of
+    a pick of this batch or one of `blocked` (the open proposals) is skipped. For exploitation, whose score ignores the
     uncertainty that the placeholders lower, a candidate whose Tanimoto (fps: the fingerprints of the ranking) to a
-    pick of this batch is above `similarity` is skipped as well (1: no such limit)."""
+    pick of this batch is above `similarity` is skipped as well (1: no such limit).
+    stats (a dict, filled in): how many eligible candidates each rule skipped: "open_proposal" (the same structure as
+    an open proposal), "same_structure" (as a pick of this batch), "similar" (exploitation's limit)."""
     mean, sd = np.asarray(mean, float).copy(), np.asarray(sd, float).copy()
     ok = np.asarray(eligible, bool).copy()
+    st = {"open_proposal": 0, "same_structure": 0, "similar": 0}
     if blocks is not None:
         blocks = np.asarray(blocks, dtype=object)
         if blocked:
-            ok &= ~np.isin(blocks, list(blocked))
+            hit = np.isin(blocks, list(blocked))
+            st["open_proposal"] = int((ok & hit).sum())
+            ok &= ~hit
     picks = []
     for j in range(n):
         s = score(mean, sd, strategy, k, goal)
@@ -1537,15 +1614,23 @@ def build_batch(mean, sd, ranker, n: int, strategy: str, k: float, goal: str, el
                       "predicted_lo": _f(lo_hi[0]), "predicted_hi": _f(lo_hi[1])})
         ok[i] = False
         if blocks is not None:
-            ok &= blocks != blocks[i]
+            same = ok & (blocks == blocks[i])
+            st["same_structure"] += int(same.sum())
+            ok &= ~same
         if strategy == "exploitation" and fps is not None and similarity < 1.0:
             from .modeling import features as feat
-            ok &= feat.tanimoto(fps[i:i + 1], fps)[0].astype(float) <= similarity
+            near = ok & (feat.tanimoto(fps[i:i + 1], fps)[0].astype(float) > similarity)
+            st["similar"] += int(near.sum())
+            ok &= ~near
+        if stats is not None:
+            stats.update(st)
         if progress:
             progress(j / n, f"pick {j + 1} of {n}")
         if j + 1 < n and ok.any():
             mean, sd = ranker.place(i, float(mean[i]))
             mean, sd = np.asarray(mean, float).copy(), np.asarray(sd, float).copy()
+    if stats is not None:
+        stats.update(st)
     return picks
 
 
@@ -1630,6 +1715,16 @@ class GPRanker:
     def interval(self, i):
         return self.state.interval(i)
 
+    def measured(self, idx):
+        """The prediction stored with the picks idx: the GP fitted on measured data only (the training set without
+        any placeholder, neither of this batch nor of open proposals): mean, latent SD (the model's SD), the SD for a
+        new measurement (latent and noise variance) and the 90 % interval for a new measurement."""
+        base = self.state.base
+        part = self.state.q.iloc[list(idx)]
+        mean, lat, noise = (np.asarray(x, float) for x in base.predict_parts(part))
+        new = np.sqrt(lat ** 2 + noise ** 2)
+        return {"mean": mean, "sd": lat, "sd_new": new, "lo": mean - base.z * new, "hi": mean + base.z * new}
+
 
 class CompactRanker:
     name = "compact"
@@ -1643,7 +1738,7 @@ class CompactRanker:
     def start(self, q):
         if self.progress:
             self.progress(0.2, "the paper's model (fitted once per training set, about a minute)")
-        m = self.t.model("compact")
+        m = self.m = self.t.model("compact")
 
         def both(p):
             mean, lo, hi = m.predict(p)
@@ -1671,6 +1766,16 @@ class CompactRanker:
     def interval(self, i):
         """The paper's model's 90 % interval for a new measurement (out-of-bag residuals; placeholders do not change it)."""
         return float(self.lo[i]), float(self.hi[i])
+
+    def measured(self, idx):
+        """The prediction stored with the picks idx: the paper's model fitted on measured data only (it never sees a
+        placeholder): mean, member SD (the model's SD, not scaled by the placeholders), its 90 % interval for a new
+        measurement and the SD for a new measurement taken from that interval ((hi - lo) / (2 z))."""
+        idx = list(idx)
+        lo, hi = np.asarray(self.lo, float)[idx], np.asarray(self.hi, float)[idx]
+        z = float(getattr(self.m, "z", Z90))
+        return {"mean": np.asarray(self.mean, float)[idx], "sd": np.asarray(self.msd, float)[idx],
+                "sd_new": (hi - lo) / (2 * z), "lo": lo, "hi": hi}
 
 
 RANKERS = {"gp": GPRanker, "compact": CompactRanker}
@@ -1719,8 +1824,10 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
     if s["skip_measured"]:
         ok &= pool["measured_IP"].isna().to_numpy()
     sc0 = score(mean0, sd0, s["strategy"], s["k"], c["goal"])
-    blocks = np.array([_block(k) for k in pool["key"]], dtype=object)
-    blocked = {_block(p["key"]) for p in c["proposals"] if p.get("state") == "open"}
+    blocks = np.array([same_structure(sk, k) for sk, k in zip(pool["skeleton"], pool["key"])], dtype=object)
+    by_key = dict(zip(pool["key"].astype(str), blocks))
+    blocked = {_structure_of(p, by_key) for p in c["proposals"] if p.get("state") == "open"}
+    skipped: dict = {}
     fps = None
     sim = float(s.get("similarity", 1.0))
     if s["strategy"] == "exploitation" and sim < 1.0:
@@ -1730,10 +1837,22 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
                           n_bits=models_mod.TanimotoGP.N_BITS, counts=False)
     picks = build_batch(mean0, sd0, ranker, s["batch_size"], s["strategy"], s["k"], c["goal"], ok,
                         lambda f, t: prog(0.8 + 0.19 * f, t), blocks=blocks, blocked=blocked, fps=fps,
-                        similarity=sim)
+                        similarity=sim, stats=skipped)
     if not picks:
-        raise CampaignError("No candidate can be proposed: every candidate is measured already, proposed or left out.")
+        raise CampaignError("No candidate can be proposed: every candidate is measured already, proposed or left out"
+                            + (f" ({skip_text(skipped, sim)})" if any(skipped.values()) else "") + ".")
     prog(0.99, "saving")
+    # what is stored as the prediction of a pick: the model fitted on measured data only (no placeholder of this batch
+    # or of open proposals); the values the ranking used after the placeholders are kept as rank_IP, rank_sd, score
+    t_m = time.perf_counter()
+    idx = [pk["index"] for pk in picks]
+    if hasattr(ranker, "measured"):
+        pm = ranker.measured(idx)
+    else:                                                 # a ranker without placeholders of its own (tests)
+        lo = np.array([np.nan if pk["predicted_lo"] is None else pk["predicted_lo"] for pk in picks], float)
+        hi = np.array([np.nan if pk["predicted_hi"] is None else pk["predicted_hi"] for pk in picks], float)
+        pm = {"mean": mean0[idx], "sd": sd0[idx], "lo": lo, "hi": hi, "sd_new": (hi - lo) / (2 * Z90)}
+    measured_s = time.perf_counter() - t_m
     order = np.lexsort((np.arange(len(sc0)), -np.nan_to_num(sc0, nan=-np.inf)))
     rnk = np.empty(len(sc0), float)
     rnk[order] = np.arange(1, len(sc0) + 1)
@@ -1745,25 +1864,42 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
         if _fingerprint(c2) != fp0:
             raise CampaignError("The campaign changed while it was ranked (goal, target conditions, pool or settings): "
                                 "this batch was discarded. Propose a batch again.")
+        # results entered and proposals made while the job ran: a pick of such a structure is dropped
+        have = {x["key"] for x in c2["results"]}
+        open_now = {_structure_of(p, by_key) for p in c2["proposals"] if p.get("state") == "open"}
         r = len(c2["rounds"]) + 1
-        props = []
+        props, dropped = [], []
         for j, pk in enumerate(picks):
             row = pool.iloc[pk["index"]]
-            props.append({"id": f"p{r}-{j + 1}", "round": r, "rank": j + 1, "key": row["key"], "smiles": row["smiles"],
-                          "name": row["name"], "cas": row["cas"], "predicted_IP": pk["predicted_IP"],
-                          "predicted_sd": pk["predicted_sd"], "predicted_lo": pk.get("predicted_lo"),
-                          "predicted_hi": pk.get("predicted_hi"), "score": pk["score"], "strategy": s["strategy"],
-                          "state": "open", "placeholder": True, "result": None})
+            why = ("a result was entered for it while the batch was built" if row["key"] in have else
+                   "it was proposed (the same structure) while the batch was built"
+                   if blocks[pk["index"]] in open_now else "")
+            if why:
+                dropped.append({"key": row["key"], "smiles": row["smiles"], "name": row["name"], "reason": why})
+                continue
+            n_ = len(props) + 1
+            props.append({"id": f"p{r}-{n_}", "round": r, "rank": n_, "key": row["key"], "smiles": row["smiles"],
+                          "name": row["name"], "cas": row["cas"], "skeleton": str(blocks[pk["index"]]),
+                          "predicted_IP": _f(pm["mean"][j]), "predicted_sd": _f(pm["sd"][j]),
+                          "predicted_sd_new": _f(pm["sd_new"][j]), "predicted_lo": _f(pm["lo"][j]),
+                          "predicted_hi": _f(pm["hi"][j]), "prediction_from": "measured",
+                          "rank_IP": pk["predicted_IP"], "rank_sd": pk["predicted_sd"], "score": pk["score"],
+                          "strategy": s["strategy"], "state": "open", "placeholder": True, "result": None})
+        if not props:
+            raise CampaignError("Every pick of this batch was entered as a result or proposed while the batch was "
+                                "built: nothing was stored. Propose a batch again.")
         c2["proposals"].extend(props)
         c2["rounds"].append({"round": r, "created_at": _now(), "strategy": s["strategy"], "k": s["k"],
                              "model": s["model"], "batch_size": s["batch_size"], "goal": c2["goal"],
                              "training": tr.describe(), "placeholders_open": len(ph),
                              "placeholder_method": ranker.method, "pool_ranked": int(len(pool)),
                              "eligible": int(ok.sum()), "seconds": secs, "target": dict(c2["target"]),
-                             "by": _who(by)})
+                             "skipped": dict(skipped), "similarity": sim if s["strategy"] == "exploitation" else None,
+                             "dropped": dropped, "proposed": len(props), "by": _who(by)})
         _log(c2, by, f"proposed round {r}: {len(props)} proposals")
         out["round"] = r
         out["proposals"] = props
+        out["dropped"] = dropped
     with _LOCK:
         pool2 = pool.copy()
         pool2["predicted_IP"], pool2["predicted_sd"], pool2["score"] = mean0, sd0, sc0
@@ -1771,9 +1907,39 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
         c_now = _update(cid, fn)
         pool2["ranked_round"] = out["round"]
         _write_pool(cid, pool2)
+    n, asked = len(out["proposals"]), s["batch_size"]
+    msg = f"Round {out['round']}: {n} proposal{'s' if n != 1 else ''}"
+    if n < asked:
+        msg += f" of {asked} asked"
+    msg += f" from {int(ok.sum()):,} eligible candidates ({secs:g} s)."
+    if len(picks) < asked:
+        msg += (f" The batch is shorter than asked: {skip_text(skipped, sim)}." if any(skipped.values()) else
+                " The batch is shorter than asked: no further candidate was eligible.")
+    elif any(skipped.values()):
+        t_ = skip_text(skipped, sim)
+        msg += f" {t_[:1].upper()}{t_[1:]}."
+    if out["dropped"]:
+        d_ = len(out["dropped"])
+        msg += (f" {d_} pick{'s were' if d_ != 1 else ' was'} dropped because a result was entered for it or it was "
+                "proposed while the batch was built.")
     return {"round": out["round"], "proposals": out["proposals"], "seconds": secs, "campaign": view(c_now),
-            "message": f"Round {out['round']}: {len(picks)} proposal{'s' if len(picks) != 1 else ''} from "
-                       f"{int(ok.sum()):,} eligible candidates ({secs:g} s)."}
+            "measured_prediction_s": round(measured_s, 3), "dropped": out["dropped"], "skipped": dict(skipped),
+            "message": msg}
+
+
+def skip_text(st: dict, sim: float = 1.0) -> str:
+    """How many candidates each rule of a batch skipped, in words."""
+    parts = []
+    if st.get("open_proposal"):
+        n = st["open_proposal"]
+        parts.append(f"{n} candidate{'s' if n != 1 else ''} with the same parent structure as an open proposal")
+    if st.get("same_structure"):
+        n = st["same_structure"]
+        parts.append(f"{n} with the same parent structure as a pick of this batch (salt forms and stereoisomers)")
+    if st.get("similar"):
+        n = st["similar"]
+        parts.append(f"{n} more similar than {sim:.2f} (Tanimoto) to a pick of this batch")
+    return ("skipped " if parts else "") + "; ".join(parts)
 
 
 # =============================================================================================== the view
@@ -1834,7 +2000,9 @@ def _stats(rows: list[dict]) -> dict:
     at proposal time). n = 1: the difference only."""
     n = len(rows)
     out = {"n": n, "mean_predicted": None, "mean_measured": None, "bias": None, "mae": None, "rmse": None,
-           "in_interval": None, "with_interval": 0, "spearman": None, "mean_sd": None, "difference": None}
+           "in_interval": None, "with_interval": 0, "spearman": None, "mean_sd": None, "difference": None,
+           "with_sd_new": 0, "without_sd_new": 0, "mae_sd_new": None, "mean_sd_new": None,
+           "with_placeholders": sum(1 for r in rows if r.get("prediction_from") == "with placeholders")}
     if not n:
         return out
     pred = np.array([r["predicted_IP"] for r in rows], float)
@@ -1842,7 +2010,13 @@ def _stats(rows: list[dict]) -> dict:
     diff = meas - pred
     out.update(mean_predicted=float(pred.mean()), mean_measured=float(meas.mean()), bias=float(diff.mean()))
     sds = [r["predicted_sd"] for r in rows if _f(r.get("predicted_sd")) is not None]
-    out["mean_sd"] = float(np.mean(sds)) if sds else None
+    out["mean_sd"] = float(np.mean(sds)) if sds else None              # the model's SD (no measurement scatter)
+    # the comparison of the error with the SD expected for a new measurement: rows with that SD only
+    cmp_ = [r for r in rows if _f(r.get("predicted_sd_new")) is not None]
+    out.update(with_sd_new=len(cmp_), without_sd_new=n - len(cmp_))
+    if cmp_:
+        out["mae_sd_new"] = float(np.mean([abs(r["IP"] - r["predicted_IP"]) for r in cmp_]))
+        out["mean_sd_new"] = float(np.mean([r["predicted_sd_new"] for r in cmp_]))
     iv = [r for r in rows if _f(r.get("predicted_lo")) is not None and _f(r.get("predicted_hi")) is not None]
     out["with_interval"] = len(iv)
     out["in_interval"] = sum(1 for r in iv if r["predicted_lo"] <= r["IP"] <= r["predicted_hi"]) if iv else None
@@ -1854,6 +2028,29 @@ def _stats(rows: list[dict]) -> dict:
         r = _spearman(pred, meas)
         out["spearman"] = r if np.isfinite(r) else None
     return out
+
+
+def _measured_after(r: dict, rnd: int, rounds: list[dict]):
+    """The last round proposed after round rnd and before the result r was entered (None: entered before the next
+    round): the proposal is still shown, and evaluated, in its own round with the prediction stored then."""
+    def at(x):
+        try:
+            return datetime.datetime.fromisoformat(str(x))
+        except (TypeError, ValueError):
+            return None
+    t = at(r.get("measured_at"))
+    if t is None:
+        return None
+    later = []
+    for rd in rounds:
+        ct = at(rd.get("created_at"))
+        if isinstance(rd.get("round"), int) and rd["round"] > rnd and ct is not None:
+            try:
+                if ct <= t:
+                    later.append(rd["round"])
+            except TypeError:                              # one stamp with, one without a time zone
+                continue
+    return max(later) if later else None
 
 
 def evaluation(c: dict) -> dict:
@@ -1879,12 +2076,24 @@ def evaluation(c: dict) -> dict:
         if r is None or _f(p.get("predicted_IP")) is None:
             continue
         meta = rounds_meta.get(p["round"], {})
+        lo, hi = _f(p.get("predicted_lo")), _f(p.get("predicted_hi"))
+        sd_new = _f(p.get("predicted_sd_new"))
+        if sd_new is None and lo is not None and hi is not None and hi >= lo:
+            sd_new = (hi - lo) / (2 * Z90)                 # a proposal stored before predicted_sd_new existed
+        if p.get("prediction_from") == "measured":
+            basis = "measured data only"
+        elif (p.get("rank") or 1) > 1 or (meta.get("placeholders_open") or 0) > 0:
+            basis = "with placeholders"                   # stored before this rule: taken after placeholders
+        else:
+            basis = "measured data only"                  # the first pick with no open proposal: no placeholder
+        after = _measured_after(r, p["round"], c.get("rounds", []))
         row = {"round": p["round"], "rank": p.get("rank"), "proposal": p["id"], "result": r["id"], "key": p["key"],
                "name": p.get("name") or "", "smiles": p["smiles"], "strategy": p.get("strategy") or meta.get("strategy"),
                "model": meta.get("model"), "predicted_IP": float(p["predicted_IP"]),
-               "predicted_sd": _f(p.get("predicted_sd")), "predicted_lo": _f(p.get("predicted_lo")),
-               "predicted_hi": _f(p.get("predicted_hi")), "IE": float(r["IE"]), "IP": float(r["IP"]),
-               "difference": float(r["IP"]) - float(p["predicted_IP"])}
+               "predicted_sd": _f(p.get("predicted_sd")), "predicted_sd_new": sd_new, "predicted_lo": lo,
+               "predicted_hi": hi, "prediction_from": basis, "rank_IP": _f(p.get("rank_IP")),
+               "rank_sd": _f(p.get("rank_sd")), "IE": float(r["IE"]), "IP": float(r["IP"]),
+               "difference": float(r["IP"]) - float(p["predicted_IP"]), "measured_after_round": after}
         samples.append(row)
         rd["rows"].append(row)
     samples.sort(key=lambda x: (x["round"], x["rank"] or 0))
@@ -1919,16 +2128,36 @@ def evaluation_sentences(ev: dict) -> list[str]:
     if not a["measured"]:
         return ["No proposal has a measured value yet: there is nothing to compare."]
     nr = len(rounds)
-    first = (f"Over {nr} round{'s' if nr != 1 else ''}, {a['measured']} of {a['proposed']} proposals were measured; ")
-    b = a["bias"]
-    first += (f"the measured value{'s were on average' if a['measured'] > 1 else ' was'} {abs(b):.2f} IP "
-              f"{'above' if b > 0 else 'below' if b < 0 else 'equal to'} the prediction{'s' if a['measured'] > 1 else ''}")
+    first = (f"Over {nr} round{'s' if nr != 1 else ''}, {a['measured']} of {a['proposed']} "
+             f"proposal{'s' if a['proposed'] != 1 else ''} {'were' if a['measured'] != 1 else 'was'} measured; ")
+    b, many = a["bias"], a["measured"] > 1
+    if abs(b) < 0.005:
+        first += (f"the measured value{'s were on average' if many else ' was'} equal to the prediction"
+                  f"{'s' if many else ''} (difference below 0.005 IP)")
+    else:
+        first += (f"the measured value{'s were on average' if many else ' was'} {abs(b):.2f} IP "
+                  f"{'above' if b > 0 else 'below'} the prediction{'s' if many else ''}")
     if a["mae"] is not None:
-        first += f" (mean absolute error {a['mae']:.2f} IP"
-        first += f"; the model's stated SD was {a['mean_sd']:.2f} IP on average)" if a["mean_sd"] is not None else ")"
+        first += f" (mean absolute error {a['mae']:.2f} IP)"
     if a["with_interval"]:
         first += (f"; {a['in_interval']} of {a['with_interval']} lay inside the predicted 90 % interval")
     out = [first + "."]
+    if a["with_sd_new"] and a["mae_sd_new"] is not None and a["with_sd_new"] > 1:
+        k = a["with_sd_new"]
+        t = (f"For {'these' if k == a['measured'] else f'the {k}'} proposals"
+             f"{'' if k == a['measured'] else ' with a stored interval'}, the mean absolute error was "
+             f"{a['mae_sd_new']:.2f} IP and the expected SD of a measurement (model uncertainty plus measurement "
+             f"scatter) {a['mean_sd_new']:.2f} IP on average")
+        if a["without_sd_new"]:
+            m = a["without_sd_new"]
+            t += (f"; {m} proposal{'s' if m != 1 else ''} without a stored interval "
+                  f"{'are' if m != 1 else 'is'} left out of this comparison")
+        out.append(t + ".")
+    if a.get("with_placeholders"):
+        m = a["with_placeholders"]
+        out.append(f"{m} of the measured proposals {'were' if m != 1 else 'was'} stored before predictions were "
+                   "taken from measured data only: their prediction was stored with placeholders (of the same batch or "
+                   "of open proposals) and is marked so in the table.")
     full = [r for r in rounds if r["measured"] >= EVAL_TREND[1] and r["mae"] is not None]
     if len(full) >= EVAL_TREND[0]:
         out.append("The mean absolute error was " + ", ".join(f"{r['mae']:.2f}" for r in full) + " IP in rounds " +
@@ -1942,16 +2171,21 @@ def evaluation_sentences(ev: dict) -> list[str]:
     return out
 
 
+# predicted_sd: the model's SD (latent / member SD, without the measurement scatter); predicted_sd_new: the SD expected
+# for a new measurement (model uncertainty plus measurement scatter); rank_IP, rank_sd: what the ranking used after
+# the placeholders (not a prediction to compare with)
 EVAL_COLS = ["round", "rank", "proposal", "result", "name", "smiles", "strategy", "model", "predicted_IP",
-             "predicted_sd", "predicted_lo", "predicted_hi", "IE", "IP", "difference"]
+             "predicted_sd", "predicted_sd_new", "predicted_lo", "predicted_hi", "prediction_from", "IE", "IP",
+             "difference", "measured_after_round", "rank_IP", "rank_sd"]
 EVAL_ROUND_COLS = ["round", "strategy", "model", "proposed", "measured", "open", "not_measured", "mean_predicted",
                    "mean_measured", "bias", "mae", "rmse", "in_interval", "with_interval", "spearman", "mean_sd",
-                   "difference", "best_IP", "best_so_far_IP"]
+                   "with_sd_new", "mae_sd_new", "mean_sd_new", "with_placeholders", "difference", "best_IP",
+                   "best_so_far_IP"]
 
 
 def export_evaluation(cid: str, path) -> list[pathlib.Path]:
-    """The evaluation: one row per MEASURED proposal (prediction columns named predicted_*) and the per-round table:
-    .xlsx with two sheets, or .csv with the rounds in a second file <name>_rounds.csv. Returns the files written."""
+    """The evaluation: one row per MEASURED proposal (prediction columns named predicted_*); .xlsx holds the per-round
+    table as a second sheet, .csv the rows only (one file: the file chosen, nothing else). Returns the files written."""
     from .prediction import _no_formula
     c = _read(cid)
     p = pathlib.Path(str(path).strip().strip('"'))
@@ -1980,10 +2214,8 @@ def export_evaluation(cid: str, path) -> list[pathlib.Path]:
             rows.to_excel(xw, sheet_name="proposals", index=False)
             rounds.to_excel(xw, sheet_name="rounds", index=False)
         return [p]
-    p2 = p.with_name(p.stem + "_rounds.csv")
     rows.to_csv(p, index=False, encoding="utf-8-sig")
-    rounds.to_csv(p2, index=False, encoding="utf-8-sig")
-    return [p, p2]
+    return [p]
 
 
 # =============================================================================================== uncertainty check

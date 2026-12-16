@@ -42,6 +42,7 @@ def test_A_a_result_flagged_placeholder_counts_nowhere(data, stub, tmp_path):
     c = campaigns._read(cid)
     c["results"].append({"id": "r77", "key": "smiles:CCCO", "smiles": "CCCO", "IE": 99.0, "IP": 2.0,
                          "placeholder": True, "predicted_IP": 1.0, "round": 0})
+    c["next_result"] = 78                                                   # else the file is damaged (C8)
     campaigns._write(c)
     c = campaigns._read(cid)
     assert [r["id"] for r in campaigns.Training(c, data).results] == ["r1"]
@@ -202,8 +203,9 @@ def test_3_changes_that_a_ranking_reads_are_refused_while_it_runs(data, stub, mo
     from excorr_workbench import routes_campaigns
     app.dependency_overrides[routes_campaigns.data] = lambda: campaigns.Data(ds, d)
     cl = TestClient(app, base_url="http://127.0.0.1")
-    r = cl.post(f"/api/campaigns/{cid}", json={"target": TARGET}, headers=H)
+    r = cl.post(f"/api/campaigns/{cid}", json={"target": {**TARGET, "pH": "7"}}, headers=H)
     assert r.status_code == 409 and "ranking of this campaign runs" in r.json()["detail"]
+    assert cl.post(f"/api/campaigns/{cid}", json={"target": TARGET}, headers=H).status_code == 200   # no change (C10)
     assert campaigns.get(cid)["ranking"] is True
     gate.set()
     info = join(j)

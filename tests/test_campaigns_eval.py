@@ -103,12 +103,14 @@ def test_the_export_holds_only_measured_proposals(data, stub, tmp_path):
     files_ = campaigns.export_evaluation(cid, tmp_path / "e.csv")
     rows = pd.read_csv(files_[0], encoding="utf-8-sig")
     assert rows["proposal"].tolist() == ["p1-1"] and rows["IP"].notna().all()
-    assert [c for c in rows.columns if c.startswith("predicted")] == ["predicted_IP", "predicted_sd", "predicted_lo",
-                                                                     "predicted_hi"]
-    rounds = pd.read_csv(files_[1], encoding="utf-8-sig")
-    assert rounds["round"].astype(str).tolist() == ["1", "all"] and rounds["open"].tolist()[0] == 1
+    assert [c for c in rows.columns if c.startswith("predicted")] == ["predicted_IP", "predicted_sd",
+                                                                     "predicted_sd_new", "predicted_lo", "predicted_hi"]
+    assert len(files_) == 1                                                   # .csv: the chosen file only
     x = campaigns.export_evaluation(cid, tmp_path / "e.xlsx")
-    assert set(pd.read_excel(x[0], sheet_name=None)) == {"proposals", "rounds"}
+    sheets = pd.read_excel(x[0], sheet_name=None)
+    assert set(sheets) == {"proposals", "rounds"}
+    rounds = sheets["rounds"]
+    assert rounds["round"].astype(str).tolist() == ["1", "all"] and rounds["open"].tolist()[0] == 1
     assert "evaluation" in campaigns.get(cid)
 
 

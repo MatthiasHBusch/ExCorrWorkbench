@@ -188,6 +188,7 @@
   function openCampaign(id) {
     sureDel = false;
     return EXR.api("campaigns/" + encodeURIComponent(id)).then(function (c) {
+      if (!C || C.id !== c.id) { draft = {}; editing = null; typed = {}; }   // typed text belongs to one campaign
       C = c; poolOff = 0; mapData = null;
       EXR.store.set("exr.al.open", id);
       document.getElementById("camp").hidden = false;
@@ -496,8 +497,10 @@
   /* ---------------------------------------------------------------- proposals: settings and the ranking job */
   function strategyText(s, k, goal, sim) {
     var better = goal === "inhibitor" ? "highest" : "lowest";
-    var same = " In every strategy a candidate is skipped when it is a stereoisomer of a pick of this batch or of an " +
-      "open proposal (the same first block of the InChIKey).";
+    var same = " In every strategy a candidate is skipped when it has the same parent structure as a pick of this " +
+      "batch or of an open proposal (the first InChIKey block of the largest fragment: salt forms and stereoisomers " +
+      "count as one). A batch can come out shorter than asked when these rules leave too few candidates; the " +
+      "message of the ranking says how many each rule skipped.";
     if (s === "exploration") return "Exploration: the candidates with the largest uncertainty come first, whatever " +
       "their predicted value; each pick lowers the uncertainty of its neighbours (placeholder), so the batch spreads " +
       "out." + same;
@@ -618,6 +621,9 @@
 
   var typed = {};             // proposal id -> {v, sc}: values typed and not saved yet (kept across re-renders)
   var resultsWaiting = false;
+  var FREE_IDS = ["r-smi", "r-name", "r-val", "r-sc"];
+  var draft = {};             // the "another structure" fields: id -> value typed (kept across re-renders)
+  var editing = null;         // an open "correct" editor: {rid, v, s} (kept across re-renders)
 
   /* ---- agent (stage 4): who entered, corrected or marked something (by, changed_by, marked_by, history) ---- */
   function resultOf(id) {
@@ -648,6 +654,19 @@
       }).join("") + "</ul></details>";
   }
   /* ---- end agent (stage 4) ---- */
+
+  /* what the diversity rules skipped in a round, and picks dropped at the save (campaigns.rank: skipped, dropped) */
+  function roundNote(rd) {
+    var sk = rd.skipped || {}, parts = [];
+    if (sk.open_proposal) parts.push(plural(sk.open_proposal, "candidate") + " with the same parent structure as an open proposal");
+    if (sk.same_structure) parts.push(plural(sk.same_structure, "candidate") + " with the same parent structure as a pick of this batch");
+    if (sk.similar) parts.push(plural(sk.similar, "candidate") + " more similar than " + num(rd.similarity, 2) + " (Tanimoto) to a pick");
+    var n = rd.proposed != null ? rd.proposed : (rd.proposals || []).length, t = [];
+    if (rd.batch_size && n < rd.batch_size) t.push(n + " of " + rd.batch_size + " asked: the batch is shorter.");
+    if (parts.length) t.push("Skipped: " + parts.join("; ") + ".");
+    (rd.dropped || []).forEach(function (x) { t.push("Dropped " + (x.name || x.smiles) + ": " + x.reason + "."); });
+    return t.length ? '<p class="small muted">' + esc(t.join(" ")) + "</p>" : "";
+  }
 
   function valueCell(p) {
     if (p.state === "measured") {
@@ -681,6 +700,9 @@
     }
     h.push('<div class="panel"><p class="small">Enter each measured value when you have it (IE in % or IP); it is ' +
       "saved at once. " + (C.best ? "Best so far: <b>" + ipie(C.best.IP) + "</b> (" + esc(C.best.name || C.best.result) + ")." : "") + "</p>" +
+      '<p class="small muted">In the tables of the rounds, "predicted IP" and "model\'s SD" come from the ranking model ' +
+      "fitted on measured data only and are what the evaluation compares; \"score at the pick\" is what the ranking used, " +
+      "after the placeholders (its values are in the cell's tooltip).</p>" +
       '<p class="actions small"><input type="text" id="r-smi" class="mono" placeholder="SMILES of another structure" size="28"> ' +
       '<input type="text" id="r-name" placeholder="name" size="12"> <input type="text" id="r-val" placeholder="value" size="6"> ' +
       '<select id="r-sc"><option value="IE">IE %</option><option value="IP">IP</option></select> <button id="r-add">Save result</button> ' +
@@ -695,13 +717,22 @@
         (rd.strategy === "balanced" ? " (k " + esc(num(rd.k, 1)) + ")" : "") + " · " + esc(rd.model) + " · trained on " +
         esc(rd.training ? rd.training.label : "") + " · " + plural(rd.eligible || 0, "eligible candidate") +
         (rd.best_so_far ? " · best so far: " + ipie(rd.best_so_far.IP) + " (" + esc(rd.best_so_far.name || rd.best_so_far.result) + ")" : "") +
-        '</p><table class="al"><thead><tr><th class="num">#</th><th>name</th><th>SMILES</th><th class="num">predicted IP</th>' +
-        '<th class="num">SD</th><th class="num">score</th><th>measured</th><th>state</th></tr></thead><tbody>' +
+        "</p>" + roundNote(rd) +
+        '<table class="al"><thead><tr><th class="num">#</th><th>name</th><th>SMILES</th>' +
+        '<th class="num" title="from the ranking model fitted on measured data only (no placeholder); compared with the ' +
+        'measured value in the evaluation">predicted IP</th><th class="num" title="the model\'s SD, without the ' +
+        'measurement scatter">model\'s SD</th><th class="num" title="the score the ranking gave this candidate when it ' +
+        'was picked, from the values after the placeholders of this batch and of open proposals">score at the pick</th>' +
+        "<th>measured</th><th>state</th></tr></thead><tbody>" +
         rd.proposals.map(function (p) {
+          var old = p.prediction_from !== "measured" && ((p.rank || 1) > 1 || (rd.placeholders_open || 0) > 0);
+          var rk = p.rank_IP != null ? "ranking value after the placeholders: " + num(p.rank_IP) + " IP, SD " + num(p.rank_sd) : "";
           return '<tr data-key="' + esc(p.key) + '"><td class="num">' + esc(p.rank) + "</td><td>" + esc(p.name) +
             '</td><td class="smi mono" title="' + esc(p.smiles) + '">' + esc(p.smiles) + '</td><td class="num">' +
-            ipie(p.predicted_IP) + '</td><td class="num">' + num(p.predicted_sd) + '</td><td class="num">' + num(p.score) +
-            "</td><td>" + valueCell(p) + '</td><td><span class="state ' + esc(p.state) + '">' +
+            ipie(p.predicted_IP) + (old ? ' <span class="muted" title="stored before predictions were taken from measured ' +
+            'data only">(with placeholders)</span>' : "") + '</td><td class="num">' + num(p.predicted_sd) +
+            '</td><td class="num"' + (rk ? ' title="' + esc(rk) + '"' : "") + ">" + num(p.score) +
+            '</td><td class="meas">' + valueCell(p) + '</td><td><span class="state ' + esc(p.state) + '">' +
             esc(p.state === "open" ? "open (placeholder)" : p.state.replace("_", " ")) + "</span></td></tr>";
         }).join("") + "</tbody></table></div>");
     });
@@ -715,7 +746,14 @@
         }).join("") + "</tbody></table></div>");
     }
     h.push(historyBox());                             // agent (stage 4): who changed what
+    var focused = a && a.id && (FREE_IDS.indexOf(a.id) >= 0 || a.id === "ed-v") && el.contains(a) ? a.id : null;
     el.innerHTML = h.join("");
+    FREE_IDS.forEach(function (fid) {                 // what was typed for another structure stays
+      var x = document.getElementById(fid);
+      if (!x) return;
+      if (draft[fid] != null) x.value = draft[fid];
+      x.oninput = x.onchange = function () { draft[fid] = x.value; };
+    });
     Array.prototype.forEach.call(el.querySelectorAll("[data-v]"), function (inp) {
       var t = typed[inp.getAttribute("data-v")];
       var sc = byData(el, "data-sc", inp.getAttribute("data-v"));
@@ -724,6 +762,11 @@
       if (sc) sc.onchange = function () { typed[inp.getAttribute("data-v")] = { v: inp.value, sc: sc.value }; };
     });
     wireResults(el);
+    if (editing) {                                    // an open "correct" editor stays open with what was typed
+      var eb = byData(el, "data-edit", editing.rid);
+      if (eb) openEditor(eb, editing); else editing = null;
+    }
+    if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
     renderEvaluation();
   }
 
@@ -740,6 +783,7 @@
     document.getElementById("r-add").onclick = function () {
       call(base() + "/results", { smiles: document.getElementById("r-smi").value, name: document.getElementById("r-name").value,
         value: document.getElementById("r-val").value, scale: document.getElementById("r-sc").value }).then(function (r) {
+        draft = {};
         took(r, r.message); renderResults(); showPool(); loadMap();
       }).catch(function (e) { message(e.message, true); });
     };
@@ -782,17 +826,7 @@
       };
     });
     Array.prototype.forEach.call(el.querySelectorAll("[data-edit]"), function (b) {
-      b.onclick = function () {
-        var td = b.parentNode, rid = b.dataset.edit;
-        td.innerHTML = '<input type="text" id="ed-v" size="6"> <select id="ed-s"><option value="IE">IE %</option>' +
-          '<option value="IP">IP</option></select> <button id="ed-ok">save</button> <button id="ed-x">cancel</button>';
-        document.getElementById("ed-x").onclick = renderResults;
-        document.getElementById("ed-ok").onclick = function () {
-          call(base() + "/results/" + encodeURIComponent(rid), { value: document.getElementById("ed-v").value,
-            scale: document.getElementById("ed-s").value }).then(function (r) { took(r, r.message); renderResults(); loadMap(); })
-            .catch(function (e) { message(e.message, true); });
-        };
-      };
+      b.onclick = function () { openEditor(b, { rid: b.dataset.edit, v: "", s: "IE" }); };
     });
     Array.prototype.forEach.call(el.querySelectorAll("[data-rm]"), function (b) {
       b.onclick = function () {
@@ -802,6 +836,24 @@
         }).catch(function (e) { message(e.message, true); });
       };
     });
+  }
+
+  /* the "correct" editor of a result in the cell of its button; what is typed is kept in `editing` */
+  function openEditor(b, state) {
+    var td = b.parentNode, rid = state.rid;
+    editing = { rid: rid, v: state.v || "", s: state.s || "IE" };
+    td.innerHTML = '<input type="text" id="ed-v" size="6"> <select id="ed-s"><option value="IE">IE %</option>' +
+      '<option value="IP">IP</option></select> <button id="ed-ok">save</button> <button id="ed-x">cancel</button>';
+    var v = document.getElementById("ed-v"), s = document.getElementById("ed-s");
+    v.value = editing.v; s.value = editing.s;
+    v.oninput = function () { if (editing) editing.v = v.value; };
+    s.onchange = function () { if (editing) editing.s = s.value; };
+    document.getElementById("ed-x").onclick = function () { editing = null; renderResults(); };
+    document.getElementById("ed-ok").onclick = function () {
+      call(base() + "/results/" + encodeURIComponent(rid), { value: v.value, scale: s.value }).then(function (r) {
+        editing = null; took(r, r.message); renderResults(); loadMap();
+      }).catch(function (e) { message(e.message, true); });
+    };
   }
 
   function transferCheck() {
@@ -906,8 +958,10 @@
           return;
         }
         var p = it.m, t = esc((p.name || p.smiles) + ", round " + p.round + ", rank " + p.rank + ": predicted " +
-          num(p.predicted_IP) + " IP (SD " + stat(p.predicted_sd) + "), measured " + num(p.IP) + " IP (IE " + EXR.ieText(p.IP) +
-          "), difference " + num(p.difference));
+          num(p.predicted_IP) + " IP (model's SD " + stat(p.predicted_sd) + ", expected SD of a measurement " +
+          stat(p.predicted_sd_new) + "), measured " + num(p.IP) + " IP (IE " + EXR.ieText(p.IP) + "), difference " +
+          num(p.difference) + (p.prediction_from === "with placeholders" ? "; prediction stored with placeholders" : "") +
+          (p.measured_after_round ? "; measured after round " + p.measured_after_round + " was proposed" : ""));
         s.push('<g class="evc" data-key="' + esc(p.key) + '" style="cursor:pointer"><title>' + t + "</title>");
         if (p.predicted_lo != null && p.predicted_hi != null) s.push('<line x1="' + x + '" x2="' + x + '" y1="' + sy(p.predicted_lo).toFixed(1) +
           '" y2="' + sy(p.predicted_hi).toFixed(1) + '" stroke="' + MUTED + '" stroke-width="0.8" stroke-opacity="0.6"/>');
@@ -928,35 +982,44 @@
   function plotB(ev) {
     var rounds = ev.rounds, W = 1180, L = 50, R = 12, T = 10;
     var turn = (W - L - R) / Math.max(rounds.length, 1) < 120, B = turn ? 90 : 40, Hh = 240 + (turn ? 50 : 0), base = Hh - B;
-    var err = function (r) { return r.mae != null ? r.mae : (r.difference != null ? Math.abs(r.difference) : null); };
+    // compared: the proposals with an SD expected for a new measurement (stored, or from the stored 90 % interval)
+    var err = function (r) { return r.with_sd_new ? r.mae_sd_new : null; };
     var vals = [0];
-    rounds.forEach(function (r) { if (err(r) != null) vals.push(err(r)); if (r.mean_sd != null) vals.push(r.mean_sd); });
+    rounds.forEach(function (r) { if (err(r) != null) vals.push(err(r)); if (r.mean_sd_new != null) vals.push(r.mean_sd_new); });
     var hi = Math.max.apply(null, vals) * 1.15 || 1;
     var sy = function (v) { return base - v / hi * (base - T); };
     var ax = bandAxis(rounds, L, W, R, base), s = [], line = [];
-    s.push('<svg width="' + W + '" height="' + Hh + '" role="img" aria-label="mean absolute error and stated SD by batch">');
+    s.push('<svg width="' + W + '" height="' + Hh + '" role="img" aria-label="mean absolute error and expected SD of a measurement by batch">');
     s.push(ax.svg + yAxis(0, hi, L, W, R, sy, "IP", T, base));
     rounds.forEach(function (r, i) {
       var cx = L + (i + 0.5) * ax.bw, e = err(r), bw = Math.min(40, ax.bw * 0.35);
+      var left = r.without_sd_new ? ", " + r.without_sd_new + " measured without a stored interval left out" : "";
       if (e != null) {
-        var hollow = r.measured < 2;
+        var hollow = r.with_sd_new < 2;
         s.push('<rect x="' + (cx - bw / 2).toFixed(1) + '" y="' + sy(e).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' +
           (base - sy(e)).toFixed(1) + '" fill="' + (hollow ? "#ffffff" : "#4c78a8") + '" stroke="#4c78a8"><title>' +
-          esc(roundLabel(r) + ": mean absolute error " + num(e) + " IP, n = " + r.measured + (hollow ? " (one value: its difference)" : "")) +
+          esc(roundLabel(r) + ": mean absolute error " + num(e) + " IP, n = " + r.with_sd_new + (hollow ? " (one value: its difference)" : "") + left) +
           "</title></rect>");
         if (hollow) s.push('<text x="' + cx + '" y="' + (sy(e) - 4).toFixed(1) + '" text-anchor="middle">n=1</text>');
+      } else if (r.without_sd_new) {
+        s.push('<text x="' + cx + '" y="' + (base - 6) + '" text-anchor="middle" fill="' + MUTED + '">' +
+          esc(r.without_sd_new + " without interval") + "</text>");
       }
-      if (r.mean_sd != null && r.measured) line.push([cx, sy(r.mean_sd), r]);
+      if (r.mean_sd_new != null && r.with_sd_new) line.push([cx, sy(r.mean_sd_new), r]);
     });
     if (line.length > 1) s.push('<polyline fill="none" stroke="#f58518" stroke-width="1.2" points="' + line.map(function (q) {
       return q[0].toFixed(1) + "," + q[1].toFixed(1); }).join(" ") + '"/>');
     line.forEach(function (q) {
       s.push('<circle cx="' + q[0].toFixed(1) + '" cy="' + q[1].toFixed(1) + '" r="3.5" fill="#f58518" stroke="#ffffff"><title>' +
-        esc(roundLabel(q[2]) + ": mean predicted SD " + num(q[2].mean_sd) + " IP, n = " + q[2].measured) + "</title></circle>");
+        esc(roundLabel(q[2]) + ": mean expected SD of a measurement " + num(q[2].mean_sd_new) + " IP, n = " + q[2].with_sd_new) + "</title></circle>");
     });
     s.push("</svg>");
+    var out = 0;
+    rounds.forEach(function (r) { out += r.without_sd_new || 0; });
     return s.join("") + '<div class="legend-r"><span><i style="background:#4c78a8;border-radius:0"></i>mean absolute error ' +
-      "(hollow: one measured value)</span><span><i style=\"background:#f58518\"></i>mean SD the model stated for these proposals</span></div>";
+      "(hollow: one measured value)</span><span><i style=\"background:#f58518\"></i>expected SD of a measurement (model " +
+      "uncertainty plus measurement scatter), mean over the same proposals</span>" +
+      (out ? "<span>" + esc(plural(out, "measured proposal") + " without a stored interval left out of this plot") + "</span>" : "") + "</div>";
   }
 
   function plotC(ev) {                                 // measured against predicted, coloured by round
@@ -1004,7 +1067,9 @@
       '</td><td class="num">' + (one ? "difference " + stat(r.difference) : stat(r.bias)) + '</td><td class="num">' +
       (one ? "–" : stat(r.mae)) + '</td><td class="num">' + (one ? "–" : stat(r.rmse)) + '</td><td class="num">' +
       (r.with_interval ? esc(r.in_interval) + " of " + esc(r.with_interval) : "–") + '</td><td class="num">' + stat(r.spearman) +
-      '</td><td class="num">' + stat(r.mean_sd) + '</td><td class="num">n=' + esc(r.measured) + "</td><td>" + bestText(r.best) +
+      '</td><td class="num">' + stat(r.mean_sd_new) + (r.without_sd_new && r.with_sd_new ? ' <span class="muted">(n=' +
+      esc(r.with_sd_new) + ")</span>" : "") + '</td><td class="num">' + stat(r.mean_sd) +
+      '</td><td class="num">n=' + esc(r.measured) + "</td><td>" + bestText(r.best) +
       "</td><td>" + bestText(r.best_so_far || r.best) + "</td></tr>";
   }
 
@@ -1015,15 +1080,25 @@
     var head = '<div class="evwrap"><table class="al evtab"><thead><tr><th>round</th><th class="num">proposed / measured / open / not measured</th>' +
       '<th class="num">mean predicted IP</th><th class="num">mean measured IP</th><th class="num">bias (measured − predicted)</th>' +
       '<th class="num">mean abs. error</th><th class="num">RMSE</th><th class="num">inside 90 % interval</th>' +
-      '<th class="num">rank correlation (from 4 values)</th><th class="num">mean predicted SD</th><th class="num">n</th>' +
+      '<th class="num">rank correlation (from 4 values)</th><th class="num">expected SD of a measurement (model ' +
+      'uncertainty plus measurement scatter)</th><th class="num">model\'s SD (without measurement scatter)</th><th class="num">n</th>' +
       "<th>best of the round</th><th>best so far</th></tr></thead><tbody>" + ev.rounds.map(function (r) {
         return evalRow(r, esc(roundLabel(r)) + (r.model ? ' <span class="muted">' + esc(r.model) + "</span>" : ""));
       }).join("") + evalRow(ev.all, "<b>all rounds</b>") + "</tbody></table></div>";
-    var rows = '<table class="al"><thead><tr><th>round</th><th class="num">rank</th><th>name</th><th class="num">predicted IP (SD)</th>' +
+    var rows = '<table class="al"><thead><tr><th>round</th><th class="num">rank</th><th>name</th><th class="num">predicted IP ' +
+      "(model's SD)</th>" +
       '<th class="num">90 % interval</th><th class="num">measured IP (IE)</th><th class="num">difference</th></tr></thead><tbody>' +
       ev.samples.map(function (p) {
-        return '<tr data-key="' + esc(p.key) + '"><td>' + esc(p.round) + '</td><td class="num">' + esc(p.rank) + "</td><td>" +
-          esc(p.name || p.smiles) + '</td><td class="num">' + num(p.predicted_IP) + " (" + stat(p.predicted_sd) + ')</td><td class="num">' +
+        var notes = [];
+        if (p.prediction_from === "with placeholders") notes.push("prediction stored with placeholders");
+        if (p.measured_after_round) notes.push("measured after round " + p.measured_after_round + " was proposed; shown in round " +
+          p.round + " with the prediction stored then");
+        return '<tr data-key="' + esc(p.key) + '"><td>' + esc(p.round) + (p.measured_after_round ? ' <span class="muted" title="' +
+          esc(notes[notes.length - 1]) + '">(measured after round ' + esc(p.measured_after_round) + ")</span>" : "") +
+          '</td><td class="num">' + esc(p.rank) + "</td><td>" + esc(p.name || p.smiles) +
+          (p.prediction_from === "with placeholders" ? ' <span class="muted" title="stored before predictions were taken from ' +
+            'measured data only">(prediction stored with placeholders)</span>' : "") +
+          '</td><td class="num">' + num(p.predicted_IP) + " (" + stat(p.predicted_sd) + ')</td><td class="num">' +
           (p.predicted_lo != null ? num(p.predicted_lo) + " to " + num(p.predicted_hi) : "–") + '</td><td class="num">' + ipie(p.IP) +
           '</td><td class="num">' + num(p.difference) + "</td></tr>";
       }).join("") + "</tbody></table>";
@@ -1033,18 +1108,19 @@
       "when it was proposed (never with a model trained on its measured value). Errors in IP; n beside every " +
       "statistic; a round with one measured value shows its difference only.</p>" + head +
       (ev.sentences || []).map(function (t) { return "<p>" + esc(t) + "</p>"; }).join("") + np +
-      '<p class="actions"><button id="ev-ex">Export the evaluation…</button></p></div>' +
+      '<p class="actions"><button id="ev-ex">Export the evaluation…</button> <span class="small muted">.xlsx: the ' +
+      "measured proposals and the per-round table (two sheets); .csv: the measured proposals only (one file)</span></p></div>" +
       (ev.samples.length || (C.proposals || []).some(function (p) { return p.state === "open"; }) ?
         "<h3>Predicted and measured, by batch</h3>" + '<div class="chart" style="overflow-x:auto">' + plotA(ev) + "</div>" : "") +
-      (ev.samples.length ? "<h3>Error and stated uncertainty, by batch</h3>" + '<div class="chart" style="overflow-x:auto">' +
+      (ev.samples.length ? "<h3>Error and expected SD of a measurement, by batch</h3>" + '<div class="chart" style="overflow-x:auto">' +
         plotB(ev) + "</div>" + '<div class="charts"><div class="chart"><h3 class="small">Measured against predicted</h3>' + plotC(ev) +
         '</div><div class="chart"><div class="tbl">' + rows + "</div></div></div>" : "");
     document.getElementById("ev-ex").onclick = function () {
-      EXR.chooseFile({ kind: "save", purpose: "export", title: "Export the evaluation",
+      EXR.chooseFile({ kind: "save", purpose: "export", title: "Export the evaluation (.xlsx with the per-round table; .csv: proposals only)",
         initialfile: "campaign_evaluation.xlsx" }).then(function (p) {
         if (!p) return null;
         return call(base() + "/export", { path: p, what: "evaluation" }).then(function (r) {
-          message("Exported to " + (r.files || [r.path]).join(" and ") + ".");
+          message("Exported to " + r.path + (/\.csv$/i.test(r.path) ? " (the measured proposals; the per-round table is in an .xlsx export)" : "") + ".");
         });
       }).catch(function (e) { message(e.message, true); });
     };
@@ -1059,7 +1135,7 @@
   }
 
   /* ---------------------------------------------------------------- the map */
-  var MAPW = 760, MAPH = 460, mapStatic = null;
+  var MAPW = 760, MAPH = 460, mapStatic = null, mapSeq = 0;
   var LAYER_TEXT = { excorr: "ExCorr 2.0", tested: "tested (a result)", batch: "open proposals (this and earlier rounds)",
     pool: "pool, not yet proposed" };
 
@@ -1119,9 +1195,16 @@
   function loadMap() {
     if (!C) return;
     clearTimeout(mapTimer);
-    var id = C.id, held = mapStatic && mapStatic.campaign === id ? mapStatic.version : "";
-    EXR.api(base() + "/map?layout=" + C.settings.map.layout + (held ? "&have=" + encodeURIComponent(held) : "")).then(function (r) {
-      if (!C || C.id !== id) return;
+    var id = C.id, lay = C.settings.map.layout, seq = ++mapSeq;
+    var held = mapStatic && mapStatic.campaign === id && mapStatic.layout === lay ? mapStatic.version : "";
+    EXR.api(base() + "/map?layout=" + encodeURIComponent(lay) + (held ? "&have=" + encodeURIComponent(held) : "")).then(function (r) {
+      // an answer is used only if it is the latest asked and still fits what the page shows (campaign, layout, version)
+      if (seq !== mapSeq || !C || C.id !== id || C.settings.map.layout !== lay) return;
+      if (r.ready && r.layout !== lay) return;
+      if (r.ready && !r.static && (!mapStatic || mapStatic.campaign !== id || mapStatic.layout !== lay ||
+          mapStatic.version !== r.static_version)) {
+        mapStatic = null; loadMap(); return;          // the pool or the layout changed meanwhile: ask for everything
+      }
       var note = document.getElementById("m-note");
       if (!r.ready) {
         var st = r.status || {};
@@ -1130,7 +1213,7 @@
         return;
       }
       if (r.static) {                                  // background and pool: kept until the pool or the layout changes
-        mapStatic = { campaign: id, version: r.static_version, background: r.background,
+        mapStatic = { campaign: id, layout: lay, version: r.static_version, background: r.background,
           pool: r.points.filter(function (p) { return p.layers[0] === "pool"; }) };
         r.points = r.points.filter(function (p) { return p.layers[0] !== "pool"; });
       }
