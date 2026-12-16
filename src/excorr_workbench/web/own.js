@@ -1,0 +1,618 @@
+/* The page "Your data": a table of own measurements is read by the local server (own.py), its columns are assigned
+   to columns of ExCorr 2.0 (chips moved onto the columns of the file: dragging with the pointer, clicking, or the
+   keyboard), the server checks the assignment after every change (what would be added, duplicates, hints), and the
+   samples are added to the store on this computer only when the button is clicked. Below: the stored batches. */
+"use strict";
+(function () {
+  var esc = EXR.esc;
+  var ST = null;            // /own/state: folder, counts, targets, groups
+  var TG = {};              // target key -> {key, label, group, description, required}
+  var T = null;             // the loaded table: /own/read's answer
+  var assign = {};          // target -> column index
+  var how = {};             // column index -> "name" | "guess" | "user"
+  var why = {};             // column index -> reason of the automatic assignment
+  var picked = null;        // the target picked up by a click or the keyboard
+  var drag = null;          // {t, x0, y0, ghost, on, over}
+  var dragEnded = 0;        // time a drag ended: the click the browser sends after it is ignored
+  var check = null, checking = false, checkSeq = 0, checkTimer = null;
+  var batchList = [], openBatch = null, rowsOffset = 0, sureDel = null;
+  var PAGE = 50;
+
+  /* EXR.api with the HTTP status on the error (410: the table is no longer in memory) */
+  function call(path, body, method) {
+    var opt = body === undefined && !method ? {} : {
+      method: method || "POST",
+      headers: { "Content-Type": "application/json", "X-ExCorr": "1" },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    };
+    return fetch("/api/" + path, opt).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = t ? JSON.parse(t) : null; } catch (e) { /* not JSON */ }
+        if (!r.ok) {
+          var err = new Error((j && j.detail) || r.status + " " + r.statusText);
+          err.status = r.status;
+          throw err;
+        }
+        return j;
+      });
+    });
+  }
+
+  function message(text, bad) {
+    document.getElementById("msg").innerHTML = text ? '<p class="' + (bad ? "warn" : "small") + '">' + esc(text) +
+      "</p>" : "";
+  }
+
+  function plural(n, one, many) { return n.toLocaleString("en") + " " + (n === 1 ? one : (many || one + "s")); }
+
+  /* ---------------------------------------------------------------- start */
+  EXR.api("meta").then(function (meta) {
+    EXR.renderFooter(meta);
+    if (!meta.data) {
+      document.getElementById("main").innerHTML = '<div id="chooser"></div>';
+      EXR.renderDataChooser(document.getElementById("chooser"), meta);
+      return;
+    }
+    return EXR.api("own/state").then(function (st) {
+      ST = st;
+      st.targets.forEach(function (t) { TG[t.key] = t; });
+      renderIntro();
+      wire();
+      loadBatches();
+    });
+  }).catch(function (e) { message(e.message, true); });
+
+  function renderIntro() {
+    document.getElementById("intro").innerHTML =
+      "<p>Add measurements of your own: load a table (CSV, Excel or parquet), assign its columns to the columns of " +
+      "ExCorr 2.0, check what will be added, then add them. The values are read the way the prediction reads a " +
+      "query (medium, concentration, material), so that they can be compared with the measured data.</p>" +
+      "<p><b>Your samples are stored on this computer only</b>, in the folder " +
+      '<span class="mono folder">' + esc(ST.folder) + "</span>, and nothing is sent anywhere. They are kept apart " +
+      "from ExCorr 2.0 and never written into its data file. In this version they are stored and shown; the " +
+      "models do not use them yet.</p>" +
+      "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. If you want to share yours, " +
+      "export them and send the exported file to the authors of ExCorr 2.0 (see the paper or the repository). " +
+      '<button id="o-export">Export for sending…</button></p>';
+    document.getElementById("o-export").onclick = exportAll;
+  }
+
+  function wire() {
+    document.getElementById("o-load").onclick = function () { load(null); };
+    document.getElementById("o-sheet").onchange = function () { readFile(T && T.path, this.value); };
+    document.getElementById("o-cancel").onclick = function () { closeMap(""); };
+    document.getElementById("o-add").onclick = addNow;
+    var tray = document.getElementById("tray");
+    tray.addEventListener("click", function (e) {
+      if (e.target.closest(".chip")) return;
+      if (picked) dropOn("tray");
+    });
+    tray.addEventListener("keydown", function (e) {
+      if (e.target !== tray) return;
+      if ((e.key === "Enter" || e.key === " ") && picked) { e.preventDefault(); dropOn("tray"); }
+    });
+    var tab = document.getElementById("mtab");
+    tab.addEventListener("click", function (e) {
+      var slot = e.target.closest("th.slot");
+      if (!slot || e.target.closest(".chip")) return;
+      if (picked) dropOn(+slot.getAttribute("data-col"));
+    });
+    tab.addEventListener("keydown", function (e) {
+      var slot = e.target.closest ? e.target.closest("th.slot") : null;
+      if (!slot || e.target !== slot) return;
+      if ((e.key === "Enter" || e.key === " ") && picked) { e.preventDefault(); dropOn(+slot.getAttribute("data-col")); }
+    });
+    var mv = document.getElementById("mapview");
+    mv.addEventListener("pointerdown", onDown);
+    mv.addEventListener("click", onChipClick);
+    mv.addEventListener("keydown", onChipKey);
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && (picked || drag)) { cancelDrag(); picked = null; renderMap(); }
+    });
+  }
+
+  /* ---------------------------------------------------------------- loading a table */
+  function load() {
+    EXR.chooseFile({ purpose: "table", title: "Choose a table of your measurements (CSV, Excel or parquet)" })
+      .then(function (p) { if (p) readFile(p, null); })
+      .catch(function (e) { message(e.message, true); });
+  }
+
+  function readFile(path, sheet) {
+    if (!path) return;
+    message("reading the table…");
+    call("own/read", { path: path, sheet: sheet || null }).then(function (r) {
+      r.path = path;
+      T = r;
+      assign = {}; how = {}; why = {}; picked = null; check = null;
+      Object.keys(r.mapping || {}).forEach(function (t) { assign[t] = r.mapping[t]; });
+      r.columns.forEach(function (c) {
+        if (c.target) how[c.index] = c.how === "name" ? "name" : "guess";
+        why[c.index] = c.reason || "";
+      });
+      message("");
+      var sb = document.getElementById("o-sheet-box"), sel = document.getElementById("o-sheet");
+      sb.hidden = !(r.sheets && r.sheets.length > 1);
+      sel.innerHTML = (r.sheets || []).map(function (s) {
+        return '<option value="' + esc(s) + '"' + (s === r.sheet ? " selected" : "") + ">" + esc(s) + "</option>";
+      }).join("");
+      document.getElementById("o-file").textContent = r.file + (r.sheet ? " (sheet " + r.sheet + ")" : "") + ": " +
+        plural(r.rows, "row") + ", " + plural(r.columns.length, "column");
+      document.getElementById("o-label").value = "";
+      document.getElementById("mapview").hidden = false;
+      renderBody();
+      renderMap();
+      scheduleCheck(0);
+    }).catch(function (e) { message(e.message, true); });
+  }
+
+  function closeMap(text) {
+    T = null; check = null; picked = null; assign = {};
+    checkSeq++;
+    document.getElementById("mapview").hidden = true;
+    document.getElementById("o-sheet-box").hidden = true;
+    document.getElementById("o-file").textContent = "";
+    message(text || "");
+  }
+
+  /* ---------------------------------------------------------------- the assignment view */
+  function colOf(t) { return assign.hasOwnProperty(t) ? assign[t] : null; }
+  function targetAt(j) {
+    for (var t in assign) if (assign.hasOwnProperty(t) && assign[t] === j) return t;
+    return null;
+  }
+  function stateOf(j) {
+    if (targetAt(j) === null) return "none";
+    return how[j] === "guess" ? "guess" : "ok";
+  }
+  var STATE_TEXT = { ok: "recognised", guess: "guess: please check", none: "not assigned: will be discarded" };
+
+  function chip(t, inSlot) {
+    var g = TG[t], j = colOf(t);
+    var guess = inSlot && how[j] === "guess";
+    return '<span class="chip' + (g.required ? " req" : "") + (picked === t ? " picked" : "") + '" tabindex="0" ' +
+      'role="button" data-t="' + esc(t) + '" title="' + esc(g.description + (g.required ? " (required)" : "") +
+      (inSlot && why[j] && how[j] !== "user" ? "\nAssigned because " + why[j] : "")) + '" aria-label="' +
+      esc(t + " (" + g.label + ")" + (inSlot ? ", assigned" : ", not assigned") + (picked === t ? ", picked up" : "")) + '">' +
+      '<span class="key">' + esc(t) + "</span>" +                       // the column name of ExCorr 2.0, as in the release
+      (g.label && g.label.toLowerCase() !== t.toLowerCase() ? ' <span class="lab">' + esc(g.label) + "</span>" : "") +
+      (guess ? '<button type="button" data-act="ok" title="confirm this guess" aria-label="confirm ' + esc(g.label) +
+        '">✓</button>' : "") +
+      (inSlot ? '<button type="button" data-act="x" title="back to the unassigned columns" aria-label="unassign ' +
+        esc(g.label) + '">×</button>' : "") + "</span>";
+  }
+
+  function renderMap() {
+    if (!T) return;
+    var tray = document.getElementById("tray");
+    var groups = ST.groups.map(function (g) {
+      var ts = ST.targets.filter(function (t) { return t.group === g.key && colOf(t.key) === null; });
+      return ts.length ? '<span class="grp"><b>' + esc(g.label) + "</b>" + ts.map(function (t) {
+        return chip(t.key, false);
+      }).join("") + "</span>" : "";
+    }).join("");
+    tray.innerHTML = groups || '<span class="empty">every column of ExCorr 2.0 is assigned</span>';
+    var head = '<thead><tr><th class="ln"></th>' + T.columns.map(function (c) {
+      var t = targetAt(c.index), st = stateOf(c.index);
+      return '<th class="slot st-' + st + '" data-col="' + c.index + '" tabindex="0" aria-label="' +
+        esc("column " + (c.name || (c.index + 1)) + ": " + STATE_TEXT[st]) + '">' +
+        (t ? chip(t, true) : '<span class="hint">drop here</span>') +
+        '<span class="stx">' + esc(STATE_TEXT[st]) + "</span></th>";
+    }).join("") + '</tr><tr><th class="ln">row</th>' + T.columns.map(function (c) {
+      var st = stateOf(c.index);
+      return '<th class="cname st-' + st + '" title="' + esc((c.name || "(no name)") + "\n" + (why[c.index] || "")) +
+        '">' + (c.name ? esc(c.name) : '<i class="muted">(no name)</i>') + "</th>";
+    }).join("") + "</tr></thead>";
+    var tab = document.getElementById("mtab");
+    var body = tab.querySelector("tbody");
+    tab.innerHTML = head;
+    if (body) tab.appendChild(body);
+    var assigned = {};
+    Object.keys(assign).forEach(function (t) { assigned[assign[t]] = true; });
+    Array.prototype.forEach.call(tab.querySelectorAll("tbody tr"), function (tr) {
+      Array.prototype.forEach.call(tr.children, function (td, k) {
+        if (k > 0) td.className = assigned[k - 1] ? "" : "off";
+      });
+    });
+    if (picked || drag) highlight(true);
+  }
+
+  function renderBody() {
+    var shown = T.preview.length;
+    var rows = T.preview.map(function (r, i) {
+      return '<tr><td class="ln">' + esc(T.lines[i]) + "</td>" + r.map(function (v) {
+        return '<td title="' + esc(v) + '">' + esc(v) + "</td>";
+      }).join("") + "</tr>";
+    }).join("");
+    var tab = document.getElementById("mtab");
+    tab.innerHTML = "<tbody>" + rows + "</tbody>";
+    document.getElementById("m-shown").textContent = shown.toLocaleString("en") + " of " +
+      plural(T.rows, "row") + " shown" + (T.rows ? "" : ": the file has a header but no rows") + ".";
+  }
+
+  /* ---------------------------------------------------------------- moving chips */
+  function move(t, dest) {
+    var from = colOf(t);
+    if (dest === "tray") {
+      if (from !== null) { delete assign[t]; delete how[from]; }
+    } else {
+      if (from === dest) return;
+      var other = targetAt(dest);
+      if (other) {
+        if (from !== null) { assign[other] = from; how[from] = "user"; }      // slot to slot: the two swap
+        else delete assign[other];                                            // from the tray: the old one goes back
+      } else if (from !== null) {
+        delete how[from];
+      }
+      assign[t] = dest;
+      how[dest] = "user";
+    }
+    picked = null;
+    renderMap();
+    focusChip(t);
+    scheduleCheck();
+  }
+
+  function dropOn(dest) { if (picked) move(picked, dest); }
+
+  function focusChip(t) {
+    var el = document.querySelector('#mapview .chip[data-t="' + t + '"]');
+    if (el) el.focus();
+  }
+
+  function highlight(on) {
+    Array.prototype.forEach.call(document.querySelectorAll("#mtab th.slot, #tray"), function (el) {
+      el.classList.toggle("droppable", !!on);
+      if (!on) el.classList.remove("dropover");
+    });
+  }
+
+  function onChipClick(e) {
+    var btn = e.target.closest("button[data-act]");
+    var c = e.target.closest(".chip");
+    if (!c) return;
+    var t = c.getAttribute("data-t"), j = colOf(t);
+    e.stopPropagation();
+    if (Date.now() - dragEnded < 300) return;
+    if (!btn) { clickChip(t); return; }                        // a click without dragging: pick up or drop
+    if (btn.getAttribute("data-act") === "x") move(t, "tray");
+    else if (j !== null) { how[j] = "user"; renderMap(); focusChip(t); scheduleCheck(); }
+  }
+
+  function clickChip(t) {
+    var j = colOf(t);
+    if (picked === t) { picked = null; renderMap(); focusChip(t); return; }
+    if (picked && j !== null) { move(picked, j); return; }    // a chip in a column: the picked chip goes there
+    picked = t;
+    renderMap();
+    focusChip(t);
+  }
+
+  function onChipKey(e) {
+    var c = e.target;
+    if (!c.classList || !c.classList.contains("chip")) return;
+    var t = c.getAttribute("data-t");
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); clickChip(t); }
+    else if ((e.key === "Delete" || e.key === "Backspace") && colOf(t) !== null) { e.preventDefault(); move(t, "tray"); }
+  }
+
+  /* pointer dragging: a ghost follows the pointer; a short press without movement is a click */
+  function onDown(e) {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    var c = e.target.closest(".chip");
+    if (!c) return;
+    e.preventDefault();
+    drag = { t: c.getAttribute("data-t"), x0: e.clientX, y0: e.clientY, ghost: null, on: false, over: null, el: c };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", cancelDrag);
+  }
+
+  function targetUnder(x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el) return null;
+    var slot = el.closest("#mtab th.slot");
+    if (slot) return slot;
+    return el.closest("#tray");
+  }
+
+  function onMove(e) {
+    if (!drag) return;
+    if (!drag.on) {
+      if (Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) < 6) return;
+      drag.on = true;
+      var g = drag.el.cloneNode(true);
+      g.classList.add("ghost");
+      g.removeAttribute("tabindex");
+      document.body.appendChild(g);
+      drag.ghost = g;
+      document.body.classList.add("dragging");
+      highlight(true);
+    }
+    drag.ghost.style.left = (e.clientX + 8) + "px";
+    drag.ghost.style.top = (e.clientY + 8) + "px";
+    var over = targetUnder(e.clientX, e.clientY);
+    if (over !== drag.over) {
+      if (drag.over) drag.over.classList.remove("dropover");
+      if (over) over.classList.add("dropover");
+      drag.over = over;
+    }
+  }
+
+  function onUp(e) {
+    if (!drag) return;
+    var d = drag;
+    var over = d.on ? targetUnder(e.clientX, e.clientY) : null;
+    cancelDrag();
+    if (d.on) dragEnded = Date.now();
+    if (!d.on || !over) return;                   // no movement: the click event that follows picks the chip up
+    if (over.id === "tray") move(d.t, "tray");
+    else move(d.t, +over.getAttribute("data-col"));
+  }
+
+  function cancelDrag() {
+    document.removeEventListener("pointermove", onMove);
+    document.removeEventListener("pointerup", onUp);
+    document.removeEventListener("pointercancel", cancelDrag);
+    if (drag && drag.ghost && drag.ghost.parentNode) drag.ghost.parentNode.removeChild(drag.ghost);
+    document.body.classList.remove("dragging");
+    drag = null;
+    highlight(!!picked);
+  }
+
+  /* ---------------------------------------------------------------- the check */
+  function scheduleCheck(delay) {
+    if (!T) return;
+    checkSeq++;
+    checking = true;
+    updateButton();
+    renderWarn();
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(runCheck, delay == null ? 400 : delay);
+  }
+
+  function runCheck() {
+    if (!T) return;
+    var seq = ++checkSeq;
+    call("own/check", { token: T.token, mapping: assign }).then(function (r) {
+      if (seq !== checkSeq) return;                 // a newer change is on its way
+      check = r; checking = false;
+      renderWarn(); updateButton();
+    }).catch(function (e) {
+      if (seq !== checkSeq) return;
+      checking = false;
+      if (e.status === 410) { closeMap(); message(e.message, true); return; }
+      check = { error: e.message };
+      renderWarn(); updateButton();
+    });
+  }
+
+  function skipDup() {
+    var cb = document.getElementById("o-skip");
+    return cb ? cb.checked : true;
+  }
+
+  function nToAdd() {
+    if (!check || check.error || !check.ready) return 0;
+    return skipDup() ? check.add_skipping : check.add_keeping;
+  }
+
+  function updateButton() {
+    var b = document.getElementById("o-add");
+    var n = nToAdd();
+    b.disabled = checking || n <= 0;
+    b.textContent = checking ? "Checking…" : "Add " + plural(n, "sample");
+  }
+
+  function rowList(rows, count) {
+    if (!rows || !rows.length) return "";
+    return ' <span class="rows">(row' + (rows.length > 1 ? "s " : " ") + esc(rows.join(", ")) +
+      (count > rows.length ? " …" : "") + ")</span>";
+  }
+
+  function matchText(kind, m) {
+    if (!m) return "";
+    if (kind === "file") return "row " + m.row + " of the file (IE " + EXR.fmtEff(m.IE, "IE") + ")";
+    if (kind === "own") return "your sample " + m.own_id + (m.IE != null ? " (IE " + EXR.fmtEff(m.IE, "IE") + ")" : "");
+    return "ExCorr 2.0 " + m.sample_id + (m.IE != null ? " (IE " + EXR.fmtEff(m.IE, "IE") + ")" : "");
+  }
+
+  function dupList(block, title) {
+    var where = { file: "inside the file", own: "in your samples", release: "in ExCorr 2.0" };
+    var parts = ["file", "own", "release"].filter(function (k) { return block[k] && block[k].count; });
+    if (!parts.length) return "";
+    return "<li>" + title + "<ul>" + parts.map(function (k) {
+      var b = block[k];
+      return "<li>" + plural(b.count, "row") + " " + where[k] + ": " + b.examples.slice(0, 5).map(function (x) {
+        return "row " + esc(x.row) + " = " + esc(matchText(k, x.match));
+      }).join("; ") + (b.count > 5 ? " …" : "") + "</li>";
+    }).join("") + "</ul></li>";
+  }
+
+  function renderWarn() {
+    var box = document.getElementById("warn");
+    if (!T) { box.innerHTML = ""; return; }
+    var keepSkip = skipDup();
+    if (!check) { box.className = "warnbox"; box.innerHTML = '<p class="busy">checking…</p>'; return; }
+    if (check.error) { box.className = "warnbox stop"; box.innerHTML = '<p class="warn">' + esc(check.error) + "</p>"; return; }
+    var c = check, out = [];
+    var busy = checking ? '<p class="busy">checking the new assignment…</p>' : "";
+    if (!c.ready) {
+      box.className = "warnbox stop";
+      box.innerHTML = busy + "<h3>Nothing can be added yet</h3><p>Assign " + esc(c.missing.join(" and ")) +
+        ": every sample needs a structure and a value.</p>" + discardedText(c);
+      return;
+    }
+    var ndup = (c.duplicates.file.count + c.duplicates.own.count + c.duplicates.release.count);
+    var n = keepSkip ? c.add_skipping : c.add_keeping;
+    out.push("<h3>" + (n ? plural(n, "sample") + " will be added" : "No sample would be added") + " (of " +
+      plural(c.rows, "row") + " in the file)</h3>");
+    var li = [];
+    if (c.refused.count) {
+      li.push("<li>" + plural(c.refused.count, "row") + " cannot be added:<ul>" + c.refused.by_reason.map(function (g) {
+        return "<li>" + esc(g.reason) + ": " + plural(g.count, "row") + rowList(g.rows, g.count) + "</li>";
+      }).join("") + "</ul></li>");
+    }
+    li.push(discardedItem(c));
+    if (ndup) {
+      li.push(dupList(c.duplicates, plural(ndup, "duplicate") + " (same experiment, same value" +
+        (keepSkip ? "; skipped" : "; added anyway") + "):"));
+    }
+    var nrep = c.repeats.file.count + c.repeats.own.count + c.repeats.release.count;
+    if (nrep) li.push(dupList(c.repeats, plural(nrep, "repeat") + " under the same conditions with another value " +
+      "(added: a new measurement):"));
+    var probs = c.messages.filter(function (m) { return m.kind === "problem"; });
+    var notes = c.messages.filter(function (m) { return m.kind !== "problem"; });
+    if (probs.length) {
+      li.push("<li>Values that could not be used for some rows (the sample is added without them):<ul>" +
+        probs.map(function (m) { return "<li>" + esc(m.text) + ": " + plural(m.count, "row") + rowList(m.rows, m.count) + "</li>"; }).join("") +
+        "</ul></li>");
+    }
+    if (c.hints.length) li.push("<li>Please check:<ul>" + c.hints.map(function (h) { return "<li>" + esc(h) + "</li>"; }).join("") + "</ul></li>");
+    if (c.notes.length || notes.length) {
+      li.push('<li class="small muted">How values were read:<ul>' + c.notes.concat(notes.map(function (m) {
+        return m.text + " (" + plural(m.count, "row") + ")";
+      })).map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") +
+        (c.message_groups > c.messages.length ? "<li>… and " + (c.message_groups - c.messages.length) + " more</li>" : "") +
+        "</ul></li>");
+    }
+    out.push("<ul>" + li.join("") + "</ul>");
+    out.push('<p><label><input type="checkbox" id="o-skip"' + (keepSkip ? " checked" : "") + "> skip duplicates</label> " +
+      '<span class="small muted" title="' + esc(c.rule) + '">what counts as a duplicate?</span></p>');
+    box.className = "warnbox" + (n ? (li.join("").length ? "" : " ok") : " stop");
+    box.innerHTML = busy + out.join("");
+    document.getElementById("o-skip").onchange = function () { renderWarn(); updateButton(); };
+  }
+
+  function discardedItem(c) {
+    if (!c.discarded_columns.length) return "";
+    return "<li>" + plural(c.discarded_columns.length, "column") + " of the file will be discarded (not assigned): " +
+      c.discarded_columns.map(function (d) { return "<b>" + esc(d.name || "(column " + (d.index + 1) + ", no name)") + "</b>"; })
+        .join(", ") + "</li>";
+  }
+
+  function discardedText(c) {
+    var t = discardedItem(c);
+    return t ? "<ul>" + t + "</ul>" : "";
+  }
+
+  /* ---------------------------------------------------------------- adding */
+  function addNow() {
+    if (!T || checking || nToAdd() <= 0) return;
+    var b = document.getElementById("o-add");
+    b.disabled = true;
+    b.textContent = "Adding…";
+    call("own/add", { token: T.token, mapping: assign, skip_duplicates: skipDup(),
+      label: document.getElementById("o-label").value }).then(function (r) {
+      closeMap(r.message + (r.batch ? " Stored as " + (r.batch.label || r.batch.id) + "." : ""));
+      loadBatches();
+    }).catch(function (e) {
+      if (e.status === 410) { closeMap(); message(e.message, true); return; }
+      message(e.message, true);
+      updateButton();
+    });
+  }
+
+  /* ---------------------------------------------------------------- the stored samples */
+  function loadBatches() {
+    return EXR.api("own/batches").then(function (r) {
+      batchList = r.batches || [];
+      renderBatches(r.samples || 0);
+      if (openBatch && !batchList.some(function (b) { return b.id === openBatch; })) {
+        openBatch = null;
+        document.getElementById("rowsview").innerHTML = "";
+      }
+    }).catch(function (e) { document.getElementById("batches").innerHTML = '<p class="warn">' + esc(e.message) + "</p>"; });
+  }
+
+  function renderBatches(total) {
+    var el = document.getElementById("batches");
+    if (!batchList.length) {
+      el.innerHTML = '<p class="small muted">No samples yet.</p>';
+      return;
+    }
+    el.innerHTML = '<table class="plain batches"><thead><tr><th>label</th><th>file</th><th>added</th>' +
+      '<th class="num">samples</th><th></th></tr></thead><tbody>' + batchList.map(function (b) {
+        var skipped = b.skipped ? " (" + [b.skipped.duplicates ? b.skipped.duplicates + " duplicates skipped" : "",
+          b.skipped.refused ? b.skipped.refused + " rows not usable" : ""].filter(Boolean).join(", ") + ")" : "";
+        return "<tr><td>" + esc(b.label) + "</td><td>" + esc(b.file || "") + (b.sheet ? " (" + esc(b.sheet) + ")" : "") +
+          "</td><td class=\"nowrap\">" + esc(String(b.added_at || "").replace("T", " ").slice(0, 16)) + "</td>" +
+          '<td class="num" title="' + esc("rows in the file: " + (b.rows_in_file != null ? b.rows_in_file : "?") + skipped) +
+          '">' + esc(b.stored) + "</td><td class=\"nowrap\">" +
+          '<button data-show="' + esc(b.id) + '">' + (openBatch === b.id ? "hide" : "show") + "</button> " +
+          '<button data-del="' + esc(b.id) + '"' + (sureDel === b.id ? ' class="sure"' : "") + ">" +
+          (sureDel === b.id ? "Remove " + esc(b.stored) + " samples?" : "remove") + "</button></td></tr>";
+      }).join("") + "</tbody></table>" +
+      '<p class="small muted">' + plural(total, "sample") + " in " + plural(batchList.length, "batch", "batches") +
+      ".</p>";
+    Array.prototype.forEach.call(el.querySelectorAll("button[data-show]"), function (btn) {
+      btn.onclick = function () {
+        var id = btn.getAttribute("data-show");
+        if (openBatch === id) { openBatch = null; document.getElementById("rowsview").innerHTML = ""; renderBatches(total); return; }
+        openBatch = id; rowsOffset = 0;
+        renderBatches(total);
+        showRows();
+      };
+    });
+    Array.prototype.forEach.call(el.querySelectorAll("button[data-del]"), function (btn) {
+      btn.onclick = function () {
+        var id = btn.getAttribute("data-del");
+        if (sureDel !== id) { sureDel = id; renderBatches(total); return; }       // asks once
+        sureDel = null;
+        call("own/batches/" + encodeURIComponent(id), undefined, "DELETE").then(function (r) {
+          message("Removed " + plural(r.removed, "sample") + ".");
+          loadBatches();
+        }).catch(function (e) { message(e.message, true); });
+      };
+    });
+  }
+
+  var COLS = [["row", "row"], ["IUPAC", "name"], ["isomeric_SMILES", "SMILES"], ["BaseMaterial", "metal"],
+    ["Alloy", "alloy"], ["AggressiveComponent", "medium"], ["conc", "conc."], ["conc_mM", "conc. mM"],
+    ["Temperatue_Celsius", "T °C"], ["duration_h", "time h"], ["pH", "pH"], ["Method", "method"],
+    ["IP", "IP (IE)"], ["DOI", "DOI"], ["Year", "year"], ["locator", "locator"], ["messages", "read as"]];
+
+  function cellOf(r, k) {
+    if (k === "IP") return r.IP == null ? "" : '<span title="' + esc(EXR.SCALES.IP.title) + '">' + EXR.fmtEff(r.IP, "IP") +
+      "</span> (" + EXR.fmtEff(r.IE, "IE") + ")";
+    if (k === "conc") return esc(((r.conc_value || "") + " " + (r.conc_unit || "")).trim());
+    if (k === "DOI") return EXR.doiLink(r.DOI);
+    var v = r[k];
+    if (typeof v === "number") return esc(EXR.fmt(v));
+    return esc(v == null ? "" : v);
+  }
+
+  function showRows() {
+    var id = openBatch;
+    EXR.api("own/rows?batch=" + encodeURIComponent(id) + "&offset=" + rowsOffset + "&limit=" + PAGE).then(function (r) {
+      if (openBatch !== id) return;
+      var b = batchList.filter(function (x) { return x.id === id; })[0] || {};
+      var el = document.getElementById("rowsview");
+      var last = Math.min(r.offset + r.rows.length, r.total);
+      el.className = "rowsview";
+      el.innerHTML = "<h3>" + esc(b.label || id) + "</h3>" +
+        '<div class="mwrap"><table class="mtab"><thead><tr>' + COLS.map(function (c) {
+          return '<th class="cname">' + esc(c[1]) + "</th>";
+        }).join("") + "</tr></thead><tbody>" + r.rows.map(function (row) {
+          return "<tr>" + COLS.map(function (c) {
+            var raw = c[0] === "IP" || c[0] === "conc" ? "" : (row[c[0]] == null ? "" : String(row[c[0]]));
+            return '<td title="' + esc(raw) + '">' + cellOf(row, c[0]) + "</td>";
+          }).join("") + "</tr>";
+        }).join("") + "</tbody></table></div>" +
+        '<p class="pager small">' + (r.total ? (r.offset + 1) + "–" + last + " of " + r.total : "no rows") +
+        ' <button id="r-prev"' + (r.offset > 0 ? "" : " disabled") + '>previous</button> <button id="r-next"' +
+        (last < r.total ? "" : " disabled") + ">next</button></p>";
+      document.getElementById("r-prev").onclick = function () { rowsOffset = Math.max(0, rowsOffset - PAGE); showRows(); };
+      document.getElementById("r-next").onclick = function () { rowsOffset += PAGE; showRows(); };
+    }).catch(function (e) { message(e.message, true); });
+  }
+
+  function exportAll() {
+    EXR.chooseFile({ kind: "save", purpose: "export", title: "Export your samples", initialfile: "excorr_own_samples.csv" })
+      .then(function (p) {
+        if (!p) return null;
+        return call("own/export", { path: p }).then(function (r) { message("Exported to " + r.path + "."); });
+      }).catch(function (e) { message(e.message, true); });
+  }
+})();

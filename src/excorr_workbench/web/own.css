@@ -1,0 +1,70 @@
+/* The page "Your data": the introduction, the assignment of the columns (chips, slots, the table of the file),
+   the warning box and the list of the samples. Colours always come with a text label. */
+.intro { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px;
+         max-width: 980px; }
+.intro p { margin: 4px 0; }
+.intro .folder { word-break: break-all; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.legend .key { display: inline-block; padding: 0 7px; border-radius: 3px; border: 1px solid var(--line); }
+.st-ok { background: var(--ok-bg); border-color: var(--ok) !important; }
+.st-guess { background: var(--warn-bg); border-color: var(--warn) !important; }
+.st-none { background: var(--bad-bg); border-color: var(--bad) !important; }
+
+/* the chips: columns of ExCorr 2.0 */
+.tray { background: var(--panel); border: 1px dashed var(--line); border-radius: 6px; padding: 6px 8px;
+        display: flex; flex-wrap: wrap; gap: 4px 14px; min-height: 40px; }
+.tray .grp { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.tray .grp > b { font-size: 11px; color: var(--muted); font-weight: 600; margin-right: 2px; }
+.tray .empty { font-size: 12px; color: var(--muted); }
+.chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 11px; font-size: 12px;
+        background: var(--accent-bg); color: var(--accent); border: 1px solid var(--accent); cursor: grab;
+        user-select: none; touch-action: none; white-space: nowrap; }
+.chip.req { font-weight: 600; }
+.chip.req::after { content: "*"; }
+.chip.picked { outline: 2px solid var(--ink); outline-offset: 1px; }
+.chip button { border: 0; background: none; padding: 0 2px; font-size: 12px; line-height: 1; color: inherit;
+               cursor: pointer; }
+.chip button:hover { color: var(--ink); }
+.ghost { position: fixed; z-index: 50; pointer-events: none; opacity: 0.9; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25); }
+body.dragging, body.dragging * { cursor: grabbing !important; }
+
+/* the table of the file: drop slots above the original column names */
+.mwrap { overflow: auto; max-height: 520px; margin-top: 8px; border: 1px solid var(--line); background: var(--panel); }
+table.mtab { border-collapse: collapse; font-size: 12px; }
+table.mtab th, table.mtab td { border-right: 1px solid var(--line2); padding: 3px 6px; text-align: left;
+                               vertical-align: top; }
+table.mtab th.slot { min-width: 130px; max-width: 260px; height: 46px; border-bottom: 1px solid var(--line);
+                     font-weight: normal; }
+table.mtab th.slot .stx { display: block; font-size: 10.5px; margin-top: 2px; color: var(--ink); }
+table.mtab th.slot .hint { color: var(--muted); font-size: 11px; font-style: italic; }
+table.mtab th.cname { position: sticky; top: 0; z-index: 2; border-bottom: 2px solid var(--line); max-width: 260px;
+                      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.mtab td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+                border-bottom: 1px solid var(--line2); }
+table.mtab td.ln, table.mtab th.ln { color: var(--muted); background: #fafafa; position: sticky; left: 0; z-index: 1;
+                                     min-width: 0; }
+table.mtab td.off { color: var(--muted); }
+.droppable { box-shadow: inset 0 0 0 2px var(--accent); }
+.dropover { box-shadow: inset 0 0 0 3px var(--ink) !important; background: var(--sel) !important; }
+.slot:focus, .tray:focus, .chip:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* the warning box */
+.warnbox { margin-top: 10px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--warn);
+           border-radius: 4px; padding: 8px 12px; font-size: 13px; }
+.warnbox.ok { border-left-color: var(--ok); }
+.warnbox.stop { border-left-color: var(--bad); }
+.warnbox h3 { margin: 0 0 4px; font-size: 14px; }
+.warnbox ul { margin: 2px 0 6px 18px; padding: 0; }
+.warnbox li { margin: 1px 0; }
+.warnbox .busy { color: var(--muted); font-style: italic; }
+.warnbox .rows { color: var(--muted); font-size: 12px; }
+
+/* the stored samples */
+table.batches { margin-bottom: 8px; }
+table.batches td.num { white-space: nowrap; }
+.rowsview { margin-top: 10px; }
+.rowsview .mwrap { max-height: 480px; }
+/* a chip names the ExCorr 2.0 column, with a plain label beside it */
+.chip .key { font-family: var(--mono, ui-monospace, Consolas, monospace); font-size: 11.5px; }
+.chip .lab { color: var(--muted); font-size: 11px; }

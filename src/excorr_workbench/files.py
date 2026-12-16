@@ -17,7 +17,7 @@ import threading
 KINDS = ("open", "save", "folder")
 TYPES = {                      # file types per purpose: [label, pattern]; the last entry is always "all files"
     "data": [["ExCorr 2.0 release table", "*.parquet"]],
-    "table": [["Tables", "*.csv *.xlsx *.parquet"], ["CSV", "*.csv"], ["Excel", "*.xlsx"]],
+    "table": [["Tables", "*.csv *.tsv *.txt *.xlsx *.xlsm *.parquet"], ["CSV", "*.csv"], ["Excel", "*.xlsx *.xlsm"]],
     "smiles": [["SMILES lists and tables", "*.smi *.txt *.csv *.xlsx"]],
     "export": [["CSV", "*.csv"], ["Excel", "*.xlsx"]],
 }

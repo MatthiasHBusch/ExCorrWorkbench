@@ -8,7 +8,8 @@ window.EXR = EXR;
 EXR.NAV = [
   ["index.html", "Data"],
   ["map.html", "Map"],
-  ["predict.html", "Predict"]
+  ["predict.html", "Predict"],
+  ["own.html", "Your data"]
 ];
 
 EXR.esc = function (s) {

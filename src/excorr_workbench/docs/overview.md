@@ -37,8 +37,37 @@ What this version does:
 | chemical space map | one point per structure, coloured by IP (accelerators turn red; colour limits IP -1 and 2, that is IE -900 % and 99 %, by default, each can be changed or switched off), zoom, select, click for its values and sources |
 | predictions | page Predict: compounds and conditions in, a prediction with its 90 % interval and the uncertainty metrics out (distance to the measured compounds and conditions, near compounds with their values, model spread, the cross-validated error at that distance, a domain verdict); in the web app, not as an agent tool |
 | model comparison | cross-validation of models on a selection, from the command line (see the README) |
+| your data | page Your data: your own measurements from a CSV, Excel or parquet table, columns assigned to those of ExCorr 2.0, checked for duplicates, stored on this computer apart from ExCorr 2.0 (section below) |
 
-Not in this version: pages per compound, paper, material or medium; training models in the web app; planning of experiments in batches (active learning).
+Not in this version: pages per compound, paper, material or medium; training models in the web app (also with your own samples); planning of experiments in batches (active learning).
+
+## Your own data
+
+The page *Your data* adds measurements of your own. You load a table (CSV with comma, semicolon or tab, Excel
+.xlsx, or parquet; up to 50 MB and 20,000 rows), and the page shows it with its own column names. Above them you
+assign the columns of ExCorr 2.0 (structure, value, material, medium, conditions, source); the page proposes an
+assignment from the column names and the values, marks what it is unsure of, and lists before anything is added:
+the rows that cannot be added (no readable structure, no value), the columns that are discarded because they are
+not assigned, values that could not be read, and duplicates. Nothing is added until you click the button.
+
+What is stored, and where: the samples are kept on this computer only, in the folder `own` of the workbench's data
+folder (Windows: `%LOCALAPPDATA%\ExCorrWorkbench\data\own`): `samples.parquet` (one row per sample: the columns
+as given, the same values read the way the prediction reads a query, IE and IP, and the import it came from) and
+`batches.json` (one entry per import). Nothing is sent anywhere. The samples are kept apart from ExCorr 2.0: the
+release file is never written, and the samples are not mixed into its rows or its statistics. In this version the
+samples are stored, shown and exported; the models do not use them yet.
+
+Duplicates: two rows count as the same experiment when they agree in the compound (the first block of the
+InChIKey), the base metal, the medium family and its molarity, the inhibitor concentration, the temperature, the
+duration and the method; numbers are compared after rounding to 3 significant figures, and a value missing on both
+sides counts as equal. With the same IE (within 0.5 percentage points) a row is a duplicate and is skipped unless
+you untick "skip duplicates"; with another IE it is a repeat under the same conditions, a new measurement, and is
+added. Rows are compared inside the file, with your stored samples and with every row of ExCorr 2.0. Adding the same
+file twice adds nothing the second time.
+
+The authors of ExCorr 2.0 would be glad to receive data for a later release: *Export for sending...* writes all
+your samples as one table, which you can send to them (see the paper or the repository). The workbench sends nothing
+by itself.
 
 ## What it is good for
 

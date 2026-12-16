@@ -51,6 +51,7 @@ and differently ("200 ppm" with the unit "mM"; with "ppm" it is fine), and a pH
 that a strong acid or base of the given strength cannot have or that lies outside the pH of the training rows on
 that metal in that medium (ph_problems; the pH is kept).
 """
+import functools
 import gzip
 import hashlib
 import json
@@ -160,6 +161,17 @@ def _same_unit(value: str, a: str, b: str, mw) -> bool:
 
 def _str(v) -> str:
     return "" if v is None or (isinstance(v, float) and np.isnan(v)) else str(v).strip()
+
+
+@functools.lru_cache(maxsize=8192)
+def _mol_items(smiles: str) -> tuple:
+    return tuple(harmonize.mol_info(smiles).items())
+
+
+def mol_info(smiles: str) -> dict:
+    """The build's harmonize.mol_info, remembered per SMILES (a table of own samples repeats its compounds; RDKit
+    and the InChIKey take most of the time of a query row). A fresh dict each time."""
+    return dict(_mol_items(smiles))
 
 
 def strong_ph(medium_family: str, molar) -> tuple[float, float] | None:
@@ -306,7 +318,7 @@ def _one(item: dict, voc, own: dict | None = None) -> tuple[dict, list[str]]:
         msg.append(note)
     smiles = _str(it.get("smiles", it.get("SMILES", it.get(pdata.STRUCT, ""))))
     too_large = chem.size_problem(smiles)          # before RDKit canonicalises it (see chem.py)
-    info = harmonize.mol_info(smiles) if smiles and not too_large else harmonize.mol_info("")
+    info = mol_info(smiles) if smiles and not too_large else mol_info("")
     iso = info["canonical_SMILES"]
     if not smiles:
         msg.append("no SMILES given")

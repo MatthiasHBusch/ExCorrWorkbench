@@ -3,7 +3,8 @@
 A local application for ExCorr 2.0, the database of corrosion modulators (inhibition efficiencies of compounds on
 metals, with medium, conditions, method and source). It runs on the user's computer and opens in the browser: find
 what is known about a compound, a class or a material, compare values inside one paper, map the chemical space,
-and predict for new structures and conditions with the uncertainty of each prediction. An agent (Claude Desktop) can
+predict for new structures and conditions with the uncertainty of each prediction, and keep measurements of
+one's own beside the data. An agent (Claude Desktop) can
 use it through MCP.
 
 **Status: in development.** The data are not part of this repository; they are the ExCorr 2.0 release
@@ -84,6 +85,29 @@ use it through MCP.
   without the precomputed results) and stored in the cache folder; later starts read them in seconds. API: `/api/predict/status`, `/prepare`,
   `/api/predict`, `/table`, `/export`, `/options` (suggestion lists), `/check` (what is read from each row, no model
   needed) (`prediction.py`, `routes_predict.py`).
+
+## Your own data
+
+- Page *Your data*: a table of own measurements (CSV with comma, semicolon or tab, UTF-8 or Windows-1252; .tsv,
+  .txt; Excel .xlsx/.xlsm with a choice of sheet; parquet; at most 50 MB, 20,000 rows, 500 columns) is read through
+  the file dialog and shown with its original column names. The columns of ExCorr 2.0 (structure and value required;
+  name, CAS, material, medium, concentration, temperature, time, pH, method, DOI, year, locator, other conditions)
+  are chips that are dragged onto the columns (or clicked, or moved with the keyboard). The page proposes an
+  assignment: green when the header names the column (English and German names, units in brackets such as
+  "Temperatur [°C]", "c (ppm)", "T (K)", "time (min)"; K, °F, minutes and days are converted), yellow for a guess by a
+  similar header or by the values (SMILES, media, DOIs, years, methods, metals), red for columns that are not added.
+- A check after every change, before anything is stored: rows that cannot be added and why, discarded columns,
+  values the harmonisation could not use (the messages of `predict.build_queries`, counted), hints (fractions instead
+  of percent, Kelvin), and duplicates inside the file, against the stored samples and against ExCorr 2.0 (same
+  compound by the first InChIKey block, base metal, medium family and molarity, concentration, temperature, duration
+  and method, numbers to 3 significant figures; same IE within 0.5 points: duplicate, skipped by default; another IE:
+  repeat, added). The samples are added only by the button.
+- The store: `samples.parquet` and `batches.json` in the folder `own` of the data folder, never next to the release
+  file and never mixed into it. A sample holds the columns as given, the harmonised query-frame columns of
+  `predict.build_queries`, IE and IP, and its batch. Batches are listed, shown and removed; all samples are exported
+  as CSV or Excel in ExCorr 2.0 column names (to send them to the authors for a later release, if one wants to). In
+  this version the samples are stored and shown, not yet used by the models. API: `/api/own/state`, `/read`,
+  `/check`, `/add`, `/batches` (GET; DELETE `/batches/{id}`), `/rows`, `/export` (`own.py`, `routes_own.py`).
 
 ## Model core (library)
 
@@ -305,6 +329,9 @@ src/excorr_workbench/
   routes_map.py   API of the map (/api/map/...)
   prediction.py   the page Predict: models of the loaded build prepared in the background, tables in, CSV out
   routes_predict.py  API of the page Predict (/api/predict/...)
+  own.py          the page Your data: own samples read, assigned, checked for duplicates and stored apart
+                  from the release (data folder, own/)
+  routes_own.py   API of the page Your data (/api/own/...)
   files.py        the operating system's file dialog (/api/files/dialog) and the paths it returned
   scale.py        the scales IP and IE (the cap at 99.99 %)
   deps.py         shared pieces of the API modules
@@ -319,7 +346,8 @@ src/excorr_workbench/
   helpdocs.py     the documentation pages (docs/*.md) for the agent and the help panel
   mcp_server.py   MCP server for Claude Desktop (command excorr-workbench-mcp)
   docs/           documentation for users and the agent (Markdown)
-  web/            pages: index.html (data view), map.html (map), predict.html (page Predict), each with its own .js,
+  web/            pages: index.html (data view), map.html (map), predict.html (page Predict), own.html (page
+                  Your data), each with its own .js,
                   common.js (shared, navigation), app.css (basic styles), vendor/ (plotly.min.js, see
                   vendor/NOTICE.txt)
   modeling/       model core (no web code)

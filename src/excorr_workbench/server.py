@@ -14,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, release, routes_data, routes_map, routes_predict
+from . import __version__, release, routes_data, routes_map, routes_own, routes_predict
 from .data import Dataset, FilterError
 
 WEB = pathlib.Path(__file__).resolve().parent / "web"
@@ -22,7 +22,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 # pages may only load from this server; Plotly needs eval and the pages set inline styles; drawings are SVG
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
        "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-ROUTERS = [routes_data.router, routes_map.router, routes_predict.router]
+ROUTERS = [routes_data.router, routes_map.router, routes_predict.router, routes_own.router]
 
 
 def _finite(v):

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ExCorr Workbench: your data</title>
+<link rel="icon" href="excorr.ico">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="workbench.css">
+<link rel="stylesheet" href="predict.css">
+<link rel="stylesheet" href="own.css">
+<script src="common.js" defer></script>
+<script src="own.js" defer></script>
+</head>
+<body class="scroll">
+<header class="top">
+  <h1>ExCorr Workbench</h1>
+  <nav id="nav"></nav>
+  <span class="grow"></span>
+  <span class="small muted">your samples stay on this computer</span>
+</header>
+<main class="page wide" id="main">
+  <h1>Your data</h1>
+  <section class="intro" id="intro"><p class="small muted">Loading…</p></section>
+  <p class="actions">
+    <button id="o-load" class="primary" title="a CSV, Excel or parquet table with one measurement per row">Load a table…</button>
+    <span id="o-sheet-box" hidden><label class="small">sheet <select id="o-sheet"></select></label></span>
+    <span id="o-file" class="small muted"></span>
+  </p>
+  <div id="msg" aria-live="polite"></div>
+  <section id="mapview" hidden>
+    <h2>Assign the columns</h2>
+    <p class="small muted">Drag a column of ExCorr 2.0 onto a column of your file (or click it, then click the column;
+      with the keyboard: Enter on a chip, then Enter on a column, Escape cancels). Columns without an assignment are
+      not added. Nothing is stored before you click the button below.</p>
+    <p class="legend small">
+      <span class="key st-ok">recognised</span> matched by its name, or assigned or confirmed by you
+      <span class="key st-guess">guess: please check</span> found by a similar name or by the values; ✓ confirms it
+      <span class="key st-none">not assigned: will be discarded</span>
+    </p>
+    <div class="tray" id="tray" tabindex="0" aria-label="unassigned columns of ExCorr 2.0; drop a chip here to unassign it"></div>
+    <div class="mwrap" id="mwrap"><table class="mtab" id="mtab"></table></div>
+    <p class="small muted" id="m-shown"></p>
+    <div class="warnbox" id="warn" aria-live="polite"></div>
+    <p class="actions">
+      <label class="small">label of this import <input type="text" id="o-label" maxlength="200" placeholder="(the file name)"></label>
+      <span class="grow"></span>
+      <button id="o-cancel">Close without adding</button>
+      <button id="o-add" class="primary" disabled>Add samples</button>
+    </p>
+  </section>
+  <h2>Your samples</h2>
+  <div id="batches"><p class="small muted">Loading…</p></div>
+  <div id="rowsview"></div>
+</main>
+<footer class="stamp" id="footer"></footer>
+</body>
+</html>
