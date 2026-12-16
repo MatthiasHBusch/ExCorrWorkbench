@@ -9,6 +9,17 @@
   var OWN_FACETS = [["BaseMaterial", "Base metal"], ["medium_family", "Medium family"], ["Method", "Method"]];
   var PALETTE = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#b279a2", "#eeca3b", "#9d755d", "#ff9da6"];
   var GREY = "#c4c7cc";
+  var INK = "#1f2328";                             // the page's ink (app.css --ink): the ring of the user's samples
+  /* the user's samples (page "Your data"): shown when the store holds any and the switch is on; the switch is the
+     data view's (sessionStorage "exr.ownShown"), so that both pages agree. OWN.info: GET /api/view/own */
+  var OWN_KEY = "exr.ownShown";
+  var OWN = { info: null, error: null };
+  function ownShown() {
+    var v = null;
+    try { v = sessionStorage.getItem(OWN_KEY); } catch (e) { /* storage off */ }
+    return v !== "0";
+  }
+  function ownWanted() { return !!(OWN.info && (OWN.info.samples > 0 || OWN.info.error) && ownShown()); }
   /* colour limits of the efficiencies, kept in IP (IE -900 % and 99 %); a limit that is switched off follows the data */
   var LIM_DEFAULT = { lo: { on: true, ip: -1 }, hi: { on: true, ip: 2 } };
   var STATE_KEY = "exr.map";
@@ -78,7 +89,9 @@
     Object.keys(s.facets || {}).forEach(function (k) {
       var v = s.facets[k] || [];
       if (v.length) {
-        out.push((labels[k] || k) + ": " + v.slice(0, 3).join(", ") + (v.length > 3 ? " and " + (v.length - 3) + " more" : ""));
+        out.push((labels[k] || k) + ": " + v.slice(0, 3).map(function (x) {
+          return k === "source_block" && x === "own" ? "your samples" : x;
+        }).join(", ") + (v.length > 3 ? " and " + (v.length - 3) + " more" : ""));
       }
     });
     if (s.text) out.push('compound contains "' + s.text + '"');
@@ -108,10 +121,12 @@
       message('<span class="warn">The plotting library (vendor/plotly.min.js) did not load.</span>');
       return;
     }
-    renderFilters();
-    renderBar();
-    renderSel();
-    poll();
+    return EXR.api("view/own").then(function (o) { OWN.info = o; }, function () { OWN.info = null; }).then(function () {
+      renderFilters();
+      renderBar();
+      renderSel();
+      poll();
+    });
   }).catch(function (e) {
     document.getElementById("loading").textContent = "The server does not answer: " + e.message;
   });
@@ -145,11 +160,14 @@
     var seq = ++view.seq, filters = spec();
     saveState();
     document.getElementById("mapcounts").textContent = "loading…";
-    var q = { filters: filters };
+    var q = { filters: filters }, cq = { filters: filters, size: 1 };
     if (view.share) q.share = view.share;
-    Promise.all([EXR.api("map/points", q), EXR.api("query", { filters: filters, size: 1 })]).then(function (res) {
+    if (ownWanted()) { q.own = true; cq.own = true; }
+    Promise.all([EXR.api("map/points", q), EXR.api("query", cq)]).then(function (res) {
       if (seq !== view.seq) return;               // an answer to an older request
       P = res[0];
+      OWN.error = P.own_error || null;
+      renderOwnBox();
       PROPS = {};
       P.properties.forEach(function (p) { PROPS[p.key] = p; });
       view.color = toIP(view.color);
@@ -174,12 +192,20 @@
     if (!c || !P) return;
     var u = P.unplaced[view.layout], shown = P.structures - u;
     var h = "<b>" + plural(shown, "structure") + "</b> from <b>" + plural(c.values, "value") + "</b> of <b>" +
-      plural(c.papers, "paper") + "</b>";
+      plural(c.papers, "paper") + "</b>" + (c.own ? " of ExCorr 2.0 + <b>" + plural(c.own.samples, "row") + "</b> of your samples" : "");
     if (u) h += " · " + plural(u, "structure") + " of these rows " + (u === 1 ? "has" : "have") + " no position in this layout";
-    var placed = P.placed[view.layout];
+    var placed = P.placed[view.layout], pl = P.columns[view.layout + "_placed"], only = P.columns.own_only;
+    if (only) {                                    // those only in your samples are told with the ring below
+      for (var j = 0; j < only.length; j++) if (only[j] && pl[j]) placed--;
+    }
     if (placed) {
       h += " · ○ open circles: " + plural(placed, "structure") + " not in the fitted layout (no row in value_ok), " +
         "placed at the mean position of " + (placed === 1 ? "its" : "their") + " most similar structures";
+    }
+    if (P.own) {
+      h += " · ring: " + plural(P.own.points, "structure") + " with " + plural(P.own.rows, "row") + " of your samples" +
+        (P.own.own_only ? " (diamond: " + P.own.own_only.toLocaleString("en") + " only in your samples, placed by " +
+          "their most similar structures)" : "");
     }
     if (P.rows_without_structure) h += " · " + plural(P.rows_without_structure, "row") + " without a structure";
     if (P.layouts[view.layout].fallback) h += ' · <span class="warn">' + esc(P.layouts[view.layout].fallback) + "</span>";
@@ -188,7 +214,7 @@
 
   /* ---------------------------------------------------------------- filters */
   function renderFilters() {
-    var h = ['<div id="own"' + (DV ? " hidden" : "") + ">"];
+    var h = ['<div id="ownbox"></div><div id="own"' + (DV ? " hidden" : "") + ">"];
     h.push('<h4>Rows</h4><label class="small"><input type="checkbox" id="f-df"' + (F.df === "on" ? " checked" : "") +
       "> only the default filter</label>");
     h.push('<h4>Compound name or SMILES</h4><input type="search" id="f-text" placeholder="substring" style="width:100%">');
@@ -212,6 +238,25 @@
       F = { df: "on", facets: {}, text: "" }; renderFilters(); load();
     };
     renderDataViewBox();
+    renderOwnBox();
+  }
+
+  /* the switch "show my samples", as in the data view; only when the store holds samples or cannot be read now */
+  function renderOwnBox() {
+    var box = document.getElementById("ownbox"), o = OWN.info;
+    if (!box) return;
+    var err = OWN.error || (o && o.error);
+    if (!o || (!(o.samples > 0) && !err)) { box.innerHTML = ""; return; }
+    box.innerHTML = '<div class="ownbox">' + (o.samples > 0 ?
+      '<label title="Your samples from the page Your data, drawn with a ring; ExCorr 2.0 itself is not changed">' +
+      '<input type="checkbox" id="m-own"' + (ownShown() ? " checked" : "") + "> show my samples (" +
+      o.samples.toLocaleString("en") + ")</label>" : "") +
+      (err && ownShown() ? '<span class="warn">' + esc(err) + " The map shows ExCorr 2.0 alone.</span>" : "") + "</div>";
+    var cb = document.getElementById("m-own");
+    if (cb) cb.onchange = function () {
+      try { sessionStorage.setItem(OWN_KEY, cb.checked ? "1" : "0"); } catch (e) { /* storage off */ }
+      load();
+    };
   }
 
   function renderDataViewBox() {
@@ -388,6 +433,9 @@
     if (name.length > 70) name = name.slice(0, 67) + "…";
     var h = "<b>" + hesc(name) + "</b><br>" + hesc(prop.label) + ": " + hesc(valueText(prop, c[prop.key][i]));
     h += "<br>" + plural(c.n_values[i], "value") + ", " + plural(c.n_papers[i], "paper");
+    if (c.own_rows && c.own_rows[i]) {
+      h += "<br>" + plural(c.own_rows[i], "row") + " of your samples" + (c.own_only[i] ? " (only in your samples)" : "");
+    }
     return c[view.layout + "_placed"][i] ? h + "<br><i>placed by its most similar structures</i>" : h;
   }
 
@@ -494,6 +542,34 @@
     return t;
   }
 
+  /* the mark of the user's samples: a ring in the page's ink around each point with rows of them (a diamond where
+     only they hold the structure); the fill keeps showing the property. Not hoverable: the point below answers. */
+  function ownTraces(sel) {
+    var c = P.columns, out = [];
+    if (!c.own_rows) return out;
+    var xs = c[view.layout + "_x"], ys = c[view.layout + "_y"];
+    [[false, "circle-open", "ring: your samples"], [true, "diamond-open", "diamond: only in your samples"]].forEach(function (k) {
+      var x = [], y = [], idx = [], size = [], chosen = [];
+      positioned().forEach(function (i) {
+        if (!c.own_rows[i] || !!c.own_only[i] !== k[0]) return;
+        if (sel && sel[c.inchikey[i]]) chosen.push(idx.length);
+        x.push(xs[i]); y.push(ys[i]); idx.push(i);
+        size.push((view.size ? sizeOf(c.n_values[i]) : 6) + 10);
+      });
+      if (!idx.length) return;
+      // a light halo under the ring, so that it stands off a dense cloud of points
+      out.push({ type: "scattergl", mode: "markers", x: x, y: y, customdata: idx, hoverinfo: "skip", showlegend: false,
+        marker: { symbol: k[1], size: size, color: "#ffffff", opacity: 0.9, line: { width: 5 } } });
+      var t = { type: "scattergl", mode: "markers", name: k[2] + " (" + idx.length.toLocaleString("en") + ")", x: x, y: y,
+        customdata: idx, hoverinfo: "skip", showlegend: true,
+        marker: { symbol: k[1], size: size, color: INK, opacity: 1, line: { width: 2.4 } },
+        unselected: { marker: { opacity: 0.25 } } };
+      if (sel) t.selectedpoints = chosen;
+      out.push(t);
+    });
+    return out;
+  }
+
   /* a ring around the clicked point */
   function pickTrace() {
     var i = pickedIndex(), c = P.columns, xs = c[view.layout + "_x"], ys = c[view.layout + "_y"];
@@ -536,6 +612,7 @@
     var prop = PROPS[view.color], sel = null;
     if (view.selection) { sel = {}; view.selection.forEach(function (k) { sel[k] = 1; }); }
     var traces = groups(prop).map(function (g) { return trace(g, prop, sel); });
+    traces = traces.concat(ownTraces(sel));
     traces.push(pickTrace());
     var lay = plotLayout();
     if (!plotted) {
@@ -608,6 +685,7 @@
     box.innerHTML = '<p class="small muted">loading…</p>';
     var q = { inchikey: key, filters: spec() };
     if (view.share) q.share = view.share;
+    if (ownWanted()) q.own = true;
     EXR.api("map/structure", q).then(function (d) {
       if (view.picked !== key) return;
       var h = [];
@@ -616,12 +694,21 @@
       h.push('<div class="small muted">InChIKey <span class="mono">' + esc(d.inchikey) + "</span> · compound_key " +
         '<span class="mono">' + esc(d.compound_key) + "</span></div>");
       var i = P ? P.columns.inchikey.indexOf(key) : -1;
-      if (i >= 0 && P.columns[view.layout + "_placed"][i]) {
+      if (d.own_only) {
+        h.push('<p class="small muted">Only in your samples, not in ExCorr 2.0: drawn as an open circle in a diamond at ' +
+          "the mean position of its most similar structures.</p>");
+      } else if (i >= 0 && P.columns[view.layout + "_placed"][i]) {
         h.push('<p class="small muted">Not part of the fitted layout (no row in value_ok): drawn as an open circle at ' +
           "the mean position of its most similar structures.</p>");
       }
+      if (d.own_rows_all) {
+        h.push('<p class="small"><span class="badge-own">yours</span> ' + plural(d.own_rows, "row") + " of your samples in " +
+          "the chosen rows" + (d.own_rows_all !== d.own_rows ? " (" + d.own_rows_all.toLocaleString("en") + " in all)" : "") +
+          "; the summary counts them like rows of ExCorr 2.0.</p>");
+      }
       if (!d.summary) {
-        h.push('<p class="warn small">No value of this structure in the chosen rows (' + d.n_rows_all + " in the release).</p>");
+        h.push('<p class="warn small">No value of this structure in the chosen rows (' + d.n_rows_all +
+          (d.own_rows_all != null ? " in ExCorr 2.0 and your samples" : " in the release") + ").</p>");
       } else {
         h.push(props(d));
         h.push(counts(d.counts));
@@ -640,7 +727,8 @@
       return v == null ? "—" : EXR.fmtEff(v, "IP") + " (IE " + EXR.fmtEff(EXR.ieOf(v), "IE") + ")";
     };
     var list = [
-      ["values", d.n_rows + (d.n_rows_all !== d.n_rows ? " of " + d.n_rows_all + " in the release" : "")],
+      ["values", d.n_rows + (d.n_rows_all !== d.n_rows ? " of " + d.n_rows_all +
+        (d.own_rows_all != null ? " in ExCorr 2.0 and your samples" : " in the release") : "")],
       ["papers", s.n_papers], ["IP median", eff("median")], ["IP max", eff("max")], ["IP min", eff("min")],
       ["main base metal", s.main_metal], ["base metals tested", s.metals]
     ];
@@ -667,7 +755,9 @@
         esc(r.IP == null ? "—" : EXR.fmtEff(r.IP, "IP")) +
         (r.IE == null ? "" : '<div class="small muted">(' + esc(EXR.fmtEff(r.IE, "IE")) + ")</div>") +
         "</td><td>" + esc(what.join(" · ")) + '<div class="small muted"><span class="mono">' + esc(r.sample_id) + "</span>" +
-        (r.default_filter ? "" : " (outside the default filter)") + " · " + (r.DOI ? EXR.doiLink(r.DOI) : "no DOI") +
+        (r.default_filter ? "" : " (outside the default filter)") + " · " +
+        (r.own ? '<span class="badge-own">yours</span> your sample, ' + esc(r.own_label) + (r.DOI ? " · " + EXR.doiLink(r.DOI) : "") :
+          (r.DOI ? EXR.doiLink(r.DOI) : "no DOI")) +
         (r.locator ? " · " + esc(r.locator) : "") + "</div></td></tr>");
     });
     h.push("</table>");

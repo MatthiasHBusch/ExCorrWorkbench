@@ -165,10 +165,15 @@ class Dataset:
         df.insert(df.columns.get_loc("IE") + 1, "IP", scale.ip_of(pd.to_numeric(df["IE"], errors="coerce")))
         self.path = path.resolve()
         self.df = df
-        self.n = len(df)
         self.sha256 = file_hash(path)
-        self.columns = list(df.columns)
+        self._prepare()
 
+    def _prepare(self) -> None:
+        """The per-row arrays the filters, sorting and lookups use, from self.df (also for the view with the user's
+        samples, ownview.py)."""
+        df = self.df
+        self.n = len(df)
+        self.columns = list(df.columns)
         self._in_df = df["default_filter"].fillna(False).astype(bool).to_numpy()
         self._name = df["IUPAC"].fillna("").astype(str).str.lower()
         self._smiles = df[STRUCT].fillna("").astype(str)
@@ -250,12 +255,7 @@ class Dataset:
         parts = self._parts(f)
         m = self._combine(parts)
         idx = np.flatnonzero(m)
-        doi = self._doi[m]
-        # a structure is an InChIKey, as on the map, in the agent tools and in the docs (several isomeric SMILES
-        # strings can share one); a table without the column falls back to the SMILES strings
-        keys = self._inchikey[m] if self._has_inchikey else self._smiles[m]
-        counts = {"values": int(len(idx)), "papers": int(doi[doi != ""].nunique()), "without_doi": int((doi == "").sum()),
-                  "structures": int(keys[keys != ""].nunique())}
+        counts = self._counts(m)
 
         facets = {}
         for k, _ in FACETS:
@@ -273,6 +273,18 @@ class Dataset:
         page = max(0, min(int(page), pages - 1))
         rows = [self.table_row(i) for i in idx[page * size:(page + 1) * size]]
         return {"counts": counts, "facets": facets, "page": page, "pages": pages, "size": size, "rows": rows}
+
+    def _counts(self, m: np.ndarray) -> dict:
+        """Values, papers, values without DOI and structures of the rows of mask m."""
+        doi = self._doi[m]
+        # a structure is an InChIKey, as on the map, in the agent tools and in the docs (several isomeric SMILES
+        # strings can share one); a table without the column falls back to the SMILES strings
+        keys = self._keys()[m]
+        return {"values": int(m.sum()), "papers": int(doi[doi != ""].nunique()), "without_doi": int((doi == "").sum()),
+                "structures": int(keys[keys != ""].nunique())}
+
+    def _keys(self) -> pd.Series:
+        return self._inchikey if self._has_inchikey else self._smiles
 
     def order(self, idx: np.ndarray, sort: str, desc: bool = False) -> np.ndarray:
         """The row positions idx sorted by a column of SORT_KEYS (others: sample_id); missing values last in both

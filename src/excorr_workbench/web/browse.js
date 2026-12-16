@@ -7,6 +7,21 @@
   var PAGE = 100;
   var view = { page: 0, pages: 1, sort: "sample_id", desc: false, sel: null, seq: 0 };
   var F = blank();
+  /* the user's samples (page "Your data") among the rows: shown when the store holds any and the switch is on
+     (sessionStorage "exr.ownShown", shared with the map; on unless switched off). OWN.info: GET /api/view/own */
+  var OWN_KEY = "exr.ownShown";
+  var OWN = { info: null, error: null };
+  function ownShown() {
+    var v = null;
+    try { v = sessionStorage.getItem(OWN_KEY); } catch (e) { /* storage off */ }
+    return v !== "0";
+  }
+  function ownOn() { return !!(OWN.info && OWN.info.samples > 0 && ownShown()); }
+  /* a value of a facet as shown: the block of the user's samples by its name */
+  function facetLabel(k, v) {
+    if (k === "source_block" && v === "own") return "your samples";
+    return v || "(empty)";
+  }
   var COLS = [
     { k: "sample_id", label: "sample_id" },
     { k: "default_filter", label: "DF", title: "in the default filter" },
@@ -131,8 +146,10 @@
       return;
     }
     takeSelection(readSelection());
-    renderFilters();
-    apply();
+    return EXR.api("view/own").then(function (o) { OWN.info = o; }, function () { OWN.info = null; }).then(function () {
+      renderFilters();
+      apply();
+    });
   }).catch(function (e) {
     document.getElementById("loading").textContent = "The server does not answer: " + e.message;
   });
@@ -143,10 +160,15 @@
     storeFilters();
     renderSelNote();
     var seq = ++view.seq;
-    EXR.api("query", { filters: spec(), sort: view.sort, desc: view.desc, page: view.page, size: PAGE }).then(function (r) {
+    var q = { filters: spec(), sort: view.sort, desc: view.desc, page: view.page, size: PAGE };
+    if (ownOn() || (OWN.info && OWN.info.error && ownShown())) q.own = true;
+    EXR.api("query", q).then(function (r) {
       if (seq !== view.seq) return;           // an answer to an older request
       view.page = r.page; view.pages = r.pages;
-      renderCounts(r.counts); renderFacetCounts(r.facets); renderTable(r.rows, r.counts.values);
+      OWN.error = r.own_error || null;
+      renderOwnBox();
+      renderCounts(r.counts); renderFacetCounts(r.facets);
+      renderTable(r.rows, r.counts.values + (r.counts.own ? r.counts.own.samples : 0));
     }).catch(function (e) {
       document.getElementById("counts").innerHTML = '<span class="warn">' + esc(e.message) + "</span>";
     });
@@ -154,7 +176,7 @@
 
   /* ---------------------------------------------------------------- filters */
   function renderFilters() {
-    var h = ['<div id="f-sel"></div>'];
+    var h = ['<div id="f-sel"></div><div id="f-own"></div>'];
     h.push('<h4>Default filter</h4><div class="small">' + [["all", "all rows"], ["on", "in the default filter"], ["off", "outside it"]].map(function (o) {
       return '<label><input type="radio" name="df" value="' + o[0] + '"' + (F.df === o[0] ? " checked" : "") + "> " + o[1] + "</label>";
     }).join("<br>") + "</div>");
@@ -191,6 +213,25 @@
     });
     document.getElementById("reset").onclick = function () { F = blank(); dropSelection(); renderFilters(); apply(); };
     renderSelNote();
+    renderOwnBox();
+  }
+  /* the switch "show my samples": only when the store holds samples (or cannot be read now: then the notice) */
+  function renderOwnBox() {
+    var box = document.getElementById("f-own"), o = OWN.info;
+    if (!box) return;
+    var err = OWN.error || (o && o.error);
+    if (!o || (!(o.samples > 0) && !err)) { box.innerHTML = ""; return; }
+    box.innerHTML = '<div class="ownbox">' + (o.samples > 0 ?
+      '<label title="Your samples from the page Your data, marked “yours”; ExCorr 2.0 itself is not changed">' +
+      '<input type="checkbox" id="f-own-on"' + (ownShown() ? " checked" : "") + "> show my samples (" +
+      o.samples.toLocaleString("en") + ")</label>" : "") +
+      (err && ownShown() ? '<span class="warn">' + esc(err) + " The rows of ExCorr 2.0 are shown alone.</span>" : "") +
+      "</div>";
+    var cb = document.getElementById("f-own-on");
+    if (cb) cb.onchange = function () {
+      try { sessionStorage.setItem(OWN_KEY, cb.checked ? "1" : "0"); } catch (e) { /* storage off */ }
+      apply();
+    };
   }
   function filterFacetList(k, q) {
     q = q.toLowerCase();
@@ -203,7 +244,7 @@
       var k = fc.key, sel = F.facets[k] || {}, list = facets[k] || [];
       var h = list.filter(function (p) { return p[1] > 0 || sel[p[0]]; }).map(function (p) {
         return '<label data-v="' + esc(p[0]) + '"><input type="checkbox" data-k="' + k + '" data-v="' + esc(p[0]) + '"' +
-          (sel[p[0]] ? " checked" : "") + "> " + esc(p[0] || "(empty)") + '<span class="c">' + p[1].toLocaleString("en") + "</span></label>";
+          (sel[p[0]] ? " checked" : "") + "> " + esc(facetLabel(k, p[0])) + '<span class="c">' + p[1].toLocaleString("en") + "</span></label>";
       });
       var box = document.querySelector("#facet-" + k + " .fl");
       box.innerHTML = h.join("") || '<span class="small muted">none</span>';
@@ -224,13 +265,17 @@
       c.papers.toLocaleString("en") + "</b> papers" + (c.without_doi ? ' <span class="small muted">(+' +
       c.without_doi.toLocaleString("en") + " values without DOI)</span>" : "") + "</span><span><b>" +
       c.structures.toLocaleString("en") + '</b> structures (distinct InChIKeys)</span><span class="small muted">of ' +
-      d.rows.toLocaleString("en") + " rows in the release, " + d.default_filter.toLocaleString("en") + " in the default filter</span>";
+      d.rows.toLocaleString("en") + " rows in the release, " + d.default_filter.toLocaleString("en") + " in the default filter</span>" +
+      (c.own ? '<span class="own-count" title="your samples from the page Your data, among the rows above the counts of ExCorr 2.0">+ <b>' +
+        c.own.samples.toLocaleString("en") + "</b> of your samples" + (c.own.samples !== c.own.usable ?
+        ' <span class="small muted">(' + c.own.usable.toLocaleString("en") + " usable)</span>" : "") + "</span>" : "");
   }
 
   /* ---------------------------------------------------------------- table */
   function cell(k, r) {
     switch (k) {
-      case "sample_id": return '<span class="mono">' + esc(r.sample_id) + "</span>";
+      case "sample_id": return '<span class="mono">' + esc(r.sample_id) + "</span>" + (r.own ?
+        '<span class="badge-own" title="' + esc("your sample, " + (r.own_label || "")) + '">yours</span>' : "");
       case "default_filter": return r.default_filter ? "✓" : '<span class="muted">–</span>';
       case "struct": return r.smiles ? '<img class="thumb" loading="lazy" src="' + EXR.svgSrc(r.smiles) + '" alt="">' : "";
       case "IUPAC": return '<span title="' + esc(r.smiles) + '">' + esc(r.IUPAC || r.smiles) + "</span>";
@@ -240,7 +285,8 @@
         return "<b>" + esc(EXR.fmtEff(r.IP, "IP")) + '</b> <span class="muted nowrap" title="IE as printed">(' +
           esc(EXR.fmtEff(r.IE, "IE")) + ")</span>";
       }
-      case "DOI": return '<span class="small">' + esc(r.DOI) + "</span>";
+      case "DOI": return '<span class="small">' + (r.own ? '<span class="muted">your sample, ' + esc(r.own_label) +
+        "</span>" + (r.DOI ? "<br>" : "") : "") + esc(r.DOI) + "</span>";
       default: return esc(fmt(r[k]));
     }
   }
@@ -255,7 +301,8 @@
     });
     h.push("</tr></thead><tbody>");
     rows.forEach(function (r) {
-      h.push('<tr data-sid="' + esc(r.sample_id) + '" class="' + (r.sample_id === view.sel ? "sel" : "") + '">' + COLS.map(function (c) {
+      h.push('<tr data-sid="' + esc(r.sample_id) + '" class="' + (r.sample_id === view.sel ? "sel" : "") + (r.own ? " own" : "") + '"' +
+        (r.own ? ' title="' + esc("your sample, " + (r.own_label || "")) + '"' : "") + ">" + COLS.map(function (c) {
         return '<td class="' + (c.k === "IUPAC" ? "cmp" : "") + '">' + cell(c.k, r) + "</td>";
       }).join("") + "</tr>");
     });
@@ -308,8 +355,19 @@
       if (smi) h.push('<div style="text-align:center;border:1px solid var(--line2);margin-bottom:6px"><img src="' +
         EXR.svgSrc(smi, "l") + '" alt="structure" style="max-width:100%;height:170px;object-fit:contain"></div>');
       h.push("<div><b>" + esc(r.IUPAC || "") + '</b></div><div class="mono">' + esc(smi || "(no structure)") + "</div>");
-      h.push('<div class="loc"><b>Source</b>: ' + (r.DOI ? EXR.doiLink(r.DOI) : "no DOI") + "<br><b>Locator</b>: " +
-        esc(r.locator || "—") + "</div>");
+      var o = r.own_sample;
+      if (o) {
+        h.push('<div class="loc"><b>Source</b>: your sample <span class="badge-own">yours</span><br><b>Import</b>: ' +
+          esc(o.label) + (o.file && o.file !== o.label ? ' <span class="muted">(' + esc(o.file) + ")</span>" : "") +
+          "<br><b>Row of the file</b>: " + esc(o.row == null ? "—" : o.row) + "<br><b>Added</b>: " + esc(o.added_at || "—") +
+          (r.DOI ? "<br><b>DOI</b>: " + EXR.doiLink(r.DOI) : "") + "<br><b>Locator</b>: " + esc(r.locator || "—") +
+          (o.usable ? "" : '<br><span class="warn">Not used by the models and outside the default filter: ' + esc(o.reason) + "</span>") +
+          (o.messages && o.messages.length ? '<br><b>Messages of the import</b>:<ul class="small" style="margin:2px 0 0;padding-left:18px">' +
+            o.messages.map(function (m) { return "<li>" + esc(m) + "</li>"; }).join("") + "</ul>" : "") + "</div>");
+      } else {
+        h.push('<div class="loc"><b>Source</b>: ' + (r.DOI ? EXR.doiLink(r.DOI) : "no DOI") + "<br><b>Locator</b>: " +
+          esc(r.locator || "—") + "</div>");
+      }
       h.push("<table>");
       META.data.columns.forEach(function (col) {
         var v = r[col];

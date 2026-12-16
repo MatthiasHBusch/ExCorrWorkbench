@@ -9,3 +9,13 @@ nav#nav a.active { background: var(--accent-bg); font-weight: 600; }
 .warn { color: var(--bad, #b00020); }
 /* a selection made on another page (the map) that filters this one */
 .selnote { margin: 4px 0 6px; padding: 5px 7px; border-radius: 4px; background: var(--accent-bg); font-size: 12px; }
+/* the user's own samples among the rows of ExCorr 2.0 (data view and map): "show my samples", a badge, a tint */
+.ownbox { margin: 4px 0 8px; padding: 5px 7px; border: 1px solid var(--line2); border-radius: 4px; background: #f7f5fb;
+  font-size: 12.5px; }
+.ownbox .warn { display: block; margin-top: 3px; font-size: 12px; }
+.badge-own { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 8px; font-size: 10.5px;
+  font-weight: 600; background: var(--unk-bg, #eee9f7); color: var(--unk, #6b5b95); vertical-align: 1px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+table.grid tr.own td { background: #f7f5fb; }
+table.grid tr.own:hover td { background: #efebf7; }
+table.grid tr.own.sel td { background: var(--sel); }

@@ -72,7 +72,9 @@
       "query (medium, concentration, material), so that they can be compared with the measured data.</p>" +
       "<p><b>Your samples are stored on this computer only</b>, in the folder " +
       '<span class="mono folder">' + esc(ST.folder) + "</span>, and nothing is sent anywhere. They are kept apart " +
-      "from ExCorr 2.0 and never written into its data file. " + '<span id="o-train"></span></p>' +   // stage 2
+      "from ExCorr 2.0 and never written into its data file. " +
+      'They also appear in the <a href="index.html">data view</a> and on the <a href="map.html">map</a>, marked as ' +
+      "yours (the switch “show my samples” there hides them). " + '<span id="o-train"></span></p>' +   // stage 2
       '<div id="o-kept" class="kept"></div>' +
       "<p>The authors of ExCorr 2.0 would be glad to receive data for a later release. If you want to share yours, " +
       "export them and send the exported file to the authors of ExCorr 2.0 (see the paper or the repository). " +
@@ -121,10 +123,16 @@
       text = "The models of the page " + link + " are fitted on ExCorr 2.0 and your samples (the expected error " +
         "there stays the one of ExCorr 2.0 alone)." +
         (t.ready ? " The models ready now: " + esc(t.ready.label) + "." : "") +
-        (t.stale ? " A refit with the current samples and settings is running in the background." : "");
+        (t.preparing_id && !t.error ? " A refit with the current samples and settings is running in the background." :
+          "");
+    }
+    if (t.error) {                       // a refit that failed: the earlier models answer; retry as on Predict
+      text += ' <span class="warn">' + esc(t.error) + '</span> <a href="#" id="o-retry">Retry</a>';
     }
     el.innerHTML = text + '<span class="train-set">' + use + " · " + weight + "</span>" +
       (err ? ' <span class="warn">' + esc(err) + "</span>" : "");
+    var retry = document.getElementById("o-retry");
+    if (retry) retry.onclick = function (e) { e.preventDefault(); setTraining({}, st); };
     var u = document.getElementById("o-use"), w = document.getElementById("o-weight");
     if (u) u.onchange = function () { setTraining({ use_own: u.checked }, st); };
     if (w) w.onchange = function () {

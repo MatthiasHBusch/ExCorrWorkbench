@@ -276,6 +276,8 @@ class Space:
                 "T": r.get("Temperatue_Celsius"), "IE": r.get("IE"), "IP": r.get("IP"), "DOI": r.get("DOI") or "",
                 "locator": _json_value(df.at[int(i), "locator"]) if "locator" in df.columns else None,
             })
+            if r.get("own"):                     # a row of the user's samples (ownview.py), never one of the release
+                rows[-1].update(own=True, own_label=r.get("own_label") or "")
         rec["rows"] = rows
         rec["truncated"] = len(idx) > limit
         return rec
@@ -415,7 +417,18 @@ def place_missing(space: "Space", layout: Layout) -> tuple[pd.DataFrame, dict]:
     `Layout.place` (UMAP: mean of the nearest structures; PCA: projection). Index InChIKey; COORDS (NaN where the
     layout has a fitted position or where placing fails) and the similarity of the nearest structure."""
     t0 = time.time()
-    smiles = space.structure_smiles(np.ones(space.ds.n, bool))
+    frame = place_structures(layout, space.structure_smiles(np.ones(space.ds.n, bool)))
+    meta = {"version": PLACE_VERSION, "build": layout.meta["build"], "layout_created": layout.meta["created"],
+            "method": f"UMAP: mean of the {K_PLACE} nearest structures, Tanimoto on Morgan bits (radius 2, 2048), "
+                      f"ties broken by Tanimoto on counts; PCA: projection", "structures": int(len(frame)), "seconds": round(time.time() - t0, 1)}
+    return frame, meta
+
+
+def place_structures(layout: Layout, smiles: pd.Series) -> pd.DataFrame:
+    """Positions by `Layout.place` for those of the structures (InChIKey -> SMILES) that lack a fitted position in
+    one layout or both; a fitted position is never replaced (NaN there). Index InChIKey; COORDS and the similarity of
+    the nearest structure. Used for the placed structures of a build and, in memory, for the structures only the
+    user's samples hold (ownview.py)."""
     fitted = layout.frame.reindex(smiles.index)
     todo = smiles[fitted["umap_x"].isna() | fitted["pca_x"].isna()]
     rows = []
@@ -425,12 +438,8 @@ def place_missing(space: "Space", layout: Layout) -> tuple[pd.DataFrame, dict]:
         p = p if np.isnan(fitted.at[key, "pca_x"]) else [np.nan, np.nan]
         near = r.get("neighbours") or []
         rows.append([u[0], u[1], p[0], p[1], near[0]["similarity"] if near else np.nan])
-    frame = pd.DataFrame(rows, columns=COORDS + ["nearest_similarity"], index=pd.Index(todo.index, name="inchikey"),
-                         dtype=float)
-    meta = {"version": PLACE_VERSION, "build": layout.meta["build"], "layout_created": layout.meta["created"],
-            "method": f"UMAP: mean of the {K_PLACE} nearest structures, Tanimoto on Morgan bits (radius 2, 2048), "
-                      f"ties broken by Tanimoto on counts; PCA: projection", "structures": int(len(frame)), "seconds": round(time.time() - t0, 1)}
-    return frame, meta
+    return pd.DataFrame(rows, columns=COORDS + ["nearest_similarity"], index=pd.Index(todo.index, name="inchikey"),
+                        dtype=float)
 
 
 def load_placed(path: pathlib.Path, layout: Layout) -> pd.DataFrame:

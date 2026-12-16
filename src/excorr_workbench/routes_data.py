@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from . import __version__, chem, config, files, release
+from . import __version__, chem, config, files, ownview, release
 from .data import FACETS, Dataset, DataError
 from .deps import dataset
 
@@ -17,6 +17,7 @@ class Query(BaseModel):
     desc: bool = False
     page: int = 0
     size: int = 100
+    own: bool = False                  # with the user's samples (ownview.py); the release alone by default
 
 
 class DataChoice(BaseModel):
@@ -43,12 +44,36 @@ def meta(request: Request):
 
 
 @router.post("/query")
-def query(q: Query, ds: Dataset = Depends(dataset)):
+def query(q: Query, request: Request, ds: Dataset = Depends(dataset)):
+    """The rows of the release; with `own` also the user's samples, when the store holds any (counts["own"]); a
+    store that cannot be read now gives the release alone and `own_error`."""
+    if q.own:
+        view, err = ownview.views(request.app).get(ds)
+        res = (view or ds).query(q.filters, q.sort, q.desc, q.page, q.size)
+        if err:
+            res["own_error"] = err
+        return res
     return ds.query(q.filters, q.sort, q.desc, q.page, q.size)
 
 
+@router.get("/view/own")
+def own_view(request: Request, ds: Dataset = Depends(dataset)):
+    """Whether the data view and the map can show the user's samples: how many the store holds, how many of them
+    are usable (a readable structure and a value of at most 100 %), and the message when it cannot be read now."""
+    view, err = ownview.views(request.app).get(ds)
+    keys = view._keys()[view.own] if view else None
+    return {"samples": view.own_count if view else 0, "usable": view.own_usable if view else 0,
+            "structures": int(keys[keys != ""].nunique()) if view else 0, "error": err, "label": ownview.LABEL}
+
+
 @router.get("/row/{sample_id}")
-def row(sample_id: str, ds: Dataset = Depends(dataset)):
+def row(sample_id: str, request: Request, ds: Dataset = Depends(dataset)):
+    """One row of the release; an id of the user's samples ("own:...") from the view of the store."""
+    if sample_id.startswith(ownview.PREFIX):
+        view, err = ownview.views(request.app).get(ds)
+        if view is None:
+            raise HTTPException(503 if err else 404, err or f"No row with sample_id {sample_id}.")
+        ds = view
     r = ds.row(sample_id)
     if r is None:
         raise HTTPException(404, f"No row with sample_id {sample_id}.")

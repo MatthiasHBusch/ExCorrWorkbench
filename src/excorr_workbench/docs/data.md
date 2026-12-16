@@ -52,6 +52,12 @@ corrected, duplicate, not found); there a value shown only in a figure could be 
 paper prints no efficiency it could be computed from printed rates or currents (flag `ie_computed`). The papers of
 the Gong collection were extracted again; there a value is taken only if the paper prints it as a number.
 
+The workbench can show your own samples (page *Your data*) among these rows, in the data view and on the map, as a
+sixth entry "your samples" of the facet *Source block* (`source_block` `own`, ids `own:...`, a badge "yours"). They
+are not part of ExCorr 2.0: the numbers in the table above, the counts at the top of the data view and the release
+file stay those of ExCorr 2.0, and the switch "show my samples" hides your samples again. A sample is in the default
+filter when it has a readable structure and an IE of at most 100 %.
+
 ## Which rows to use
 
 - **`value_ok`**: a valid value of any kind (usable verdict, no duplicate, an efficiency in percent, a structure that
