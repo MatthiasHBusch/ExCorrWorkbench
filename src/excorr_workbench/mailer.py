@@ -44,6 +44,7 @@ import urllib.parse
 
 MAPI_START = 15.0            # seconds for the child to find the provider (loading a mail program's MAPI DLL)
 MAPI_SETTLE = 3.0            # seconds after "go" in which an immediate failure would be reported
+MAPI_WRITE = 5.0             # seconds to hand a line to the child's stdin
 XDG_WAIT = 15.0
 MAILTO_MAX = 1800            # characters of a mailto: link at most (some mail programs cut longer ones)
 MAPI_LOGON_UI, MAPI_DIALOG, MAPI_TO = 0x1, 0x8, 1
@@ -207,13 +208,24 @@ def _stop(proc) -> None:
 
 
 def _send_line(proc, text: str) -> None:
-    try:
-        proc.stdin.write(text)
-        proc.stdin.flush()
-    except (OSError, ValueError) as e:
+    """Writes a line to the child's stdin, waiting at most MAPI_WRITE seconds (a child that started but does not
+    read would otherwise hold the request): on a timeout or an error the child is stopped (_stop) and the step
+    fails for a reason of ours."""
+    err = []
+
+    def write():
+        try:
+            proc.stdin.write(text)
+            proc.stdin.flush()
+        except (OSError, ValueError, AttributeError) as e:
+            err.append(e)
+    t = threading.Thread(target=write, name="excorr-mapi-write", daemon=True)
+    t.start()
+    t.join(MAPI_WRITE)
+    if t.is_alive() or err:
         _stop(proc)
-        raise MailError(f"the MAPI helper of the workbench did not take the mail ({type(e).__name__})",
-                        ours=True) from None
+        why = "in time" if t.is_alive() else f"({type(err[0]).__name__})"
+        raise MailError(f"the MAPI helper of the workbench did not take the mail {why}", ours=True)
 
 
 def _mapi(to, name, subject, body, attachment) -> None:

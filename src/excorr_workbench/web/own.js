@@ -804,8 +804,10 @@
   }
 
   /* ---------------------------------------------------------------- sending to the authors */
-  var SEND = null;          // /own/send/prepare's answer shown in the panel; SEND.opened once an open was started
-  var sendBusy = false;     // an open is on its way: Cancel, the switch and the text are locked
+  /* SEND: /own/send/prepare's answer shown in the panel, with SEND.state "idle" | "opening" | "opened" and
+     SEND.attempted (an open of its file was started: the panel never deletes that file) */
+  var SEND = null;
+  var sendBusy = false;     // state "opening": Cancel, the switch and the text are locked
 
   function openSend(batchIds) {
     prepareSend(batchIds, false, null);
@@ -819,8 +821,10 @@
     box.hidden = false;
     box.innerHTML = '<p class="busy small muted">writing the file for the mail…</p>';
     call("own/send/prepare", { batches: batchIds, anonymous: !!anonymous }).then(function (r) {
-      if (old && !old.opened && old.file !== r.file) dropFile(old.file);
+      if (old && !old.attempted && old.file !== r.file) dropFile(old.file);
       r.batchIds = batchIds;
+      r.state = "idle";
+      r.attempted = false;
       SEND = r;
       renderSend(keep);
       renderOutbox(r.outbox, r.folder);
@@ -843,7 +847,9 @@
       '<span class="mono folder">' + esc(r.folder) + "</span>.</p>" +
       '<p class="small">The columns carry the names of ExCorr 2.0. Along with the values go: ' + esc(r.bookkeeping) +
       ". The folders of your original files are not included." + (r.anonymous ? " Left out as you chose: the " +
-      "columns " + esc((r.emptied || []).join(", ")) + " are empty." : "") + " The first rows:</p>" +
+      "columns " + esc((r.emptied || []).join(", ")) + " are empty" + (r.anonymous_text ? "; left out: " +
+      esc(r.anonymous_text.emptied) + "; kept: " + esc(r.anonymous_text.kept) : "") + "." : "") +
+      " The first rows:</p>" +
       '<div class="mwrap"><table class="mtab"><thead><tr>' + r.columns.map(function (c) {
         return '<th class="cname">' + esc(c) + "</th>";
       }).join("") + "</tr></thead><tbody>" + r.rows.map(function (row) {
@@ -853,7 +859,9 @@
         }).join("") + "</tr>";
       }).join("") + "</tbody></table></div>" +
       '<p><label><input type="checkbox" id="s-anon"' + (r.anonymous ? " checked" : "") + "> leave out the labels " +
-      "and file names of my imports (the columns " + esc((r.emptied || []).join(", ")) + " stay empty)</label></p>" +
+      "and file names of my imports (" + esc(r.anonymous_text ? r.anonymous_text.emptied + " are left out; " +
+      r.anonymous_text.kept + " stay" : "the columns " + (r.emptied || []).join(", ") + " stay empty") +
+      ")</label></p>" +
       '<label class="block small" for="s-subject">Subject</label><input type="text" id="s-subject" class="subject" ' +
       'maxlength="200">' +
       '<label class="block small" for="s-body">Text of the mail (fill in the lines; you can change it here and in ' +
@@ -861,17 +869,17 @@
       '<p class="small muted">The button opens the mail in your mail program, with the file attached where the ' +
       "mail program allows it. Nothing is sent until you send it there.</p>" +
       '<p class="actions"><button id="s-open" class="primary">Open the mail in my mail program</button> ' +
-      '<button id="s-cancel">' + (r.opened ? "Close" : "Cancel") + "</button></p>" +
+      '<button id="s-cancel">' + (r.state === "opened" ? "Close" : "Cancel") + "</button></p>" +
       '<div id="s-result" aria-live="polite"></div>';
-    if (r.opened) document.getElementById("s-open").disabled = true;
+    if (r.state === "opened") document.getElementById("s-open").disabled = true;
     document.getElementById("s-subject").value = keep ? keep.subject : r.subject;
     document.getElementById("s-body").value = keep ? keep.body : r.body;
     document.getElementById("s-anon").onchange = function () {
-      if (sendBusy || SEND.opened) { this.checked = SEND.anonymous; return; }
+      if (SEND.state !== "idle") { this.checked = SEND.anonymous; return; }
       prepareSend(SEND.batchIds, this.checked, { subject: document.getElementById("s-subject").value,
         body: document.getElementById("s-body").value });
     };
-    document.getElementById("s-open").onclick = openMail;
+    document.getElementById("s-open").onclick = function (e) { e.preventDefault(); openMail(false); };
     document.getElementById("s-cancel").onclick = closeSend;
   }
 
@@ -884,15 +892,17 @@
     });
   }
 
-  /* again: the "open it again" link after a success (a second draft only when asked for) */
+  /* again (true only from the "open it again" link after a success): a second draft only when asked for */
   function openMail(again) {
-    if (!SEND || sendBusy || (SEND.opened && again !== true)) return;
+    if (!SEND || SEND.state === "opening" || (SEND.state === "opened" && again !== true)) return;
     var out = document.getElementById("s-result");
-    SEND.opened = true;                                        // from now on the file is never deleted by the panel
+    SEND.state = "opening";
+    SEND.attempted = true;                                     // from now on the file is never deleted by the panel
     setSendBusy(true);
     out.innerHTML = '<p class="busy small muted">opening your mail program…</p>';
     call("own/send/open", { file: SEND.file, subject: document.getElementById("s-subject").value,
       body: document.getElementById("s-body").value }).then(function (r) {
+      SEND.state = "opened";
       setSendBusy(false);
       document.getElementById("s-open").disabled = true;      // one draft per click; "open it again" for another
       document.getElementById("s-cancel").textContent = "Close";
@@ -904,8 +914,10 @@
       document.getElementById("s-again").onclick = function (e) { e.preventDefault(); openMail(true); };
       loadOutbox();
     }).catch(function (e) {
+      if (SEND) SEND.state = "idle";                          // back to idle: every control unlocked, file kept
       setSendBusy(false);
       out.innerHTML = '<p class="warn">' + esc(e.message) + "</p>";
+      loadOutbox();
     });
   }
 
@@ -913,7 +925,7 @@
 
   function closeSend() {
     if (sendBusy) return;
-    if (SEND && !SEND.opened) dropFile(SEND.file);              // never opened in a mail: not kept
+    if (SEND && !SEND.attempted) dropFile(SEND.file);           // never tried in a mail: not kept
     SEND = null;
     var box = document.getElementById("sendview");
     box.hidden = true;
@@ -949,7 +961,7 @@
         var name = btn.getAttribute("data-drop");
         if (SEND && SEND.file === name) {
           if (sendBusy) return;                                 // an open of this file is on its way
-          SEND.opened = true;                                   // the panel's file: not deleted twice
+          SEND.attempted = true;                                // the panel's file: not deleted twice
         }
         dropFile(name);
       };

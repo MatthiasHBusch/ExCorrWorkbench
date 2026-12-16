@@ -826,10 +826,45 @@ def test_the_panel_locks_while_a_mail_is_opened(client):
     js = client.get("/own.js").text
     i = js.index("function openMail(")
     body = js[i:js.index("\n  }\n", i)]
-    assert body.index("SEND.opened = true") < body.index('call("own/send/open"')
+    assert body.index("SEND.attempted = true") < body.index('call("own/send/open"')
     assert "setSendBusy(true)" in body and "open it again" in body
     assert 'document.getElementById("s-open").disabled = true' in body
     lock = js[js.index("function setSendBusy("):]
     assert all(x in lock[:400] for x in ('"s-cancel"', '"s-anon"', '"s-subject"', '"s-body"'))
     close = js[js.index("function closeSend("):]
     assert "if (sendBusy) return;" in close[:200]
+
+
+def test_leaving_out_the_labels_drops_a_campaigns_name_only_where_the_app_wrote_it(dataset, no_mail):
+    m = {"isomeric_SMILES": 0, "IE": 1, "other_condition": 2}
+    own.add(table(["SMILES", "IE", "notes"], [[BTA, "92", "active-learning campaign Secret project Alpha"],
+                                              ["NC(N)=S", "60", "pH adjusted"]]),
+            m, dataset.df, label="Secret project Alpha", origin="campaign:c1")
+    own.add(table(["SMILES", "IE", "notes"], [["CCO", "50", "active-learning campaign my own words"]]),
+            m, dataset.df, label="mine")
+    p = own.prepare_send(anonymous=True)
+    x = pd.read_excel(own.outbox_dir() / p["file"], dtype=str, keep_default_na=False).set_index("isomeric_SMILES")
+    assert x.loc[BTA, "other_condition"] == "active-learning campaign"            # the name is gone
+    assert x.loc["NC(N)=S", "other_condition"] == "pH adjusted"                  # the user's text stays
+    assert x.loc["CCO", "other_condition"] == "active-learning campaign my own words"   # not from a campaign
+    assert x.loc[BTA, "origin"] == "campaign:c1" and x.loc[BTA, "own_id"]          # ids and origin stay
+    col = p["columns"].index("other_condition")
+    assert not any("Secret" in str(r[col]) for r in p["rows"])
+    assert "name of a campaign" in p["anonymous_text"]["emptied"] and "origin" in p["anonymous_text"]["kept"]
+    plain = own.prepare_send(anonymous=False)
+    xp = pd.read_excel(own.outbox_dir() / plain["file"], dtype=str, keep_default_na=False)
+    assert "active-learning campaign Secret project Alpha" in set(xp["other_condition"])
+
+
+def test_a_failed_open_returns_the_panel_to_idle(client):
+    """own.js: three states (idle, opening, opened); a failure goes back to idle with every control unlocked and the
+    file kept; the button's click event is never taken for the "open it again" argument (checked in the source)."""
+    js = client.get("/own.js").text
+    i = js.index("function openMail(")
+    body = js[i:js.index("\n  }\n", i)]
+    fail = body[body.index(".catch("):]
+    assert 'SEND.state = "idle"' in fail and "setSendBusy(false)" in fail and "dropFile" not in fail
+    assert 'SEND.state = "opening"' in body and 'SEND.state = "opened"' in body and "SEND.attempted = true" in body
+    assert 'getElementById("s-open").onclick = openMail;' not in js and "openMail(false)" in js
+    assert "SEND.opened" not in js
+    assert js.index('if (SEND.state !== "idle") { this.checked') > 0

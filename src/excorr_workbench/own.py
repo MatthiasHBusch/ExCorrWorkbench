@@ -1746,7 +1746,9 @@ def export(path) -> pathlib.Path:
 def _export_frame(df: pd.DataFrame, anonymous: bool = False) -> pd.DataFrame:
     """The samples in ExCorr 2.0 column names (EXPORT) with each import's label and file name (only the name, never
     its folder), text cells guarded against spreadsheet formulas. anonymous: the columns ANONYMOUS_EMPTY (label,
-    file name and the messages of the import, which quote cells of the file) are empty."""
+    file name and the messages of the import, which quote cells of the file) are empty, and the other_condition the
+    app wrote for a sample from a campaign (origin "campaign:..." and the text CAMPAIGN_NOTE + name) loses the
+    campaign's name; a user's own text there is never touched. Ids, time stamps and origin stay."""
     from .prediction import _no_formula
     out = df[EXPORT].copy().reset_index(drop=True)
     info = {b["id"]: b for b in batches()}
@@ -1758,6 +1760,9 @@ def _export_frame(df: pd.DataFrame, anonymous: bool = False) -> pd.DataFrame:
     if anonymous:
         for c in ANONYMOUS_EMPTY:
             out[c] = ""
+        oc = out["other_condition"].astype(object).where(out["other_condition"].notna(), "").astype(str)
+        made = out["origin"].astype(str).str.startswith("campaign:") & oc.str.startswith(CAMPAIGN_NOTE + " ")
+        out.loc[made, "other_condition"] = CAMPAIGN_NOTE
     for c in out.columns:
         if out[c].dtype == object or pd.api.types.is_string_dtype(out[c]):
             out[c] = out[c].map(_no_formula)
@@ -1771,6 +1776,10 @@ OUTBOX_KEEP = 20             # attachments kept in the outbox folder (the newest
 SEND_PREVIEW = 8             # rows shown in the page before the mail is opened
 OUTBOX_NAME = re.compile(r"excorr2_samples_\d{8}-\d{6}(?:-[0-9a-f]{6}|-\d{1,3})?\.xlsx")   # fullmatch only
 ANONYMOUS_EMPTY = ("batch_label", "file", "messages")   # emptied with "leave out the labels and file names"
+CAMPAIGN_NOTE = "active-learning campaign"               # campaigns.py writes "<this> <name>" into other_condition
+ANONYMOUS_TEXT = {"emptied": "the columns batch_label, file and messages, and the name of a campaign in "
+                             "other_condition (it reads \"active-learning campaign\")",
+                  "kept": "the ids and time stamps of the import (own_id, batch, added_at), the row numbers and origin"}
 SEND_BOOKKEEPING = ("own_id, batch, row (the row number in your file), added_at, origin, messages (how the values "
                     "were read), batch_label and file (the label and the file name of the import, not its folder)")
 
@@ -1889,6 +1898,7 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
             "left_out": [{"reason": r, "count": c} for r, c in left.items()],
             "columns": list(out.columns), "rows": [[py(v) for v in r] for r in head.itertuples(index=False)],
             "anonymous": bool(anonymous), "bookkeeping": SEND_BOOKKEEPING, "emptied": list(ANONYMOUS_EMPTY),
+            "anonymous_text": ANONYMOUS_TEXT,
             "to": CONTACT_EMAIL, "to_name": CONTACT_NAME, "subject": subject, "body": body,
             "outbox": outbox()}
 

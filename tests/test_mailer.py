@@ -285,3 +285,25 @@ def test_a_long_subject_is_cut_too():
         assert q["subject"][0].endswith("…") and subject.startswith(q["subject"][0][:-1])
         raw = url.split("subject=")[1].split("&")[0]
         assert urllib.parse.unquote(raw, errors="strict") == q["subject"][0]     # no broken percent escape
+
+
+def test_a_child_that_does_not_read_is_stopped(monkeypatch, att):
+    monkeypatch.setattr(mailer, "MAPI_WRITE", 0.2)
+    procs = []
+
+    class Stuck(FakeStdin):
+        def write(self, t):                           # a full pipe: the write blocks until the child is killed
+            self.proc.release.wait(5)
+            raise BrokenPipeError(32, "killed")
+
+    def spawn(args):
+        p = FakeProc([], block=True)
+        p.stdin = Stuck(p)
+        procs.append(p)
+        return p
+    record(monkeypatch, "win32", spawn=spawn)
+    import time
+    t0 = time.monotonic()
+    r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
+    assert time.monotonic() - t0 < 3 and procs[0].killed and not procs[0].go.is_set()
+    assert r["method"] == "mailto" and "did not take the mail in time" in r["fault"]
