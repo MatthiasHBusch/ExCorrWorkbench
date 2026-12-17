@@ -1431,10 +1431,11 @@ EXPORT_COLS = ["campaign", "result", "round", "proposal", "smiles", "name", "cas
 
 
 def _by_cols(r: dict) -> dict:
-    """Who entered a result's value and who changed it last, for the exports: "agent", else "" (the user; never
-    changed)."""
-    return {"entered_by": "agent" if r.get("by") == "agent" else "",
-            "changed_by": "agent" if r.get("changed_by") == "agent" else ""}
+    """For the exports: "agent" in entered_by when an agent entered the result's value, in changed_by when an agent
+    changed it at any time (the last change or one in its history, as the mark of a transferred value: _agent_hand);
+    else "" (the user; never changed)."""
+    entered, corrected = _agent_hand(r)
+    return {"entered_by": "agent" if entered else "", "changed_by": "agent" if corrected else ""}
 
 
 def export(cid: str, path, ids=None) -> pathlib.Path:

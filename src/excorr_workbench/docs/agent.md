@@ -132,8 +132,9 @@ the authors stays your step on the page Your data.
 
 ## Your data and the conversation
 
-What the tools return becomes part of your conversation with Claude and is sent to Anthropic like anything else you
-type. Make sure your use of Claude is allowed for the data and the questions you bring.
+What the tools return becomes part of your conversation with the agent and is sent to the provider of its model
+(Anthropic for Claude Desktop; for another client, the provider you chose there) like anything else you type. Make
+sure your use of the agent is allowed for the data and the questions you bring.
 
 ## Connecting an agent
 
@@ -148,8 +149,9 @@ the same server as an entry of Claude Desktop's configuration file.
   has the details.
 - **Another MCP client:** give it the command as a server it starts itself (stdio).
 
-A workbench started from a source folder (not installed) needs `PYTHONPATH` beside the command; the menu says so
-and the JSON holds it.
+A workbench that does not run from the Windows installation or from a normal installation with pip (for example
+one started from a source folder) can need environment variables beside the command, such as `PYTHONPATH`; the menu
+then lists them and the JSON holds them.
 
 ## Setting up Claude Desktop
 

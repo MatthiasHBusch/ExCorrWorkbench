@@ -1,4 +1,4 @@
-"""Second audit of the campaigns (points C1-C10): what the evaluation compares (the SD expected for a new measurement;
+"""Campaigns, points of a second review (C1-C10): what the evaluation compares (the SD expected for a new measurement;
 predictions from measured data only), results entered while a ranking runs, the map's late answers, the export of
 the evaluation, hand-edited files, short batches and salt forms, no-op settings during a ranking, wording."""
 import json

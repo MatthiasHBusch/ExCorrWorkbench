@@ -175,9 +175,10 @@
       'claude_desktop_config.json of Claude Desktop">copy as JSON for Claude Desktop</a> ' +
       '<span class="small agentcopied" aria-live="polite">' + esc(A.copied) + "</span></div>";
     var env = c.env || {}, keys = Object.keys(env);
-    if (keys.length) h += '<p class="small muted">This workbench runs from a source folder: the client must also set ' +
+    if (keys.length) h += '<p class="small muted">Beside the command, the client must set ' +
+      (keys.length === 1 ? "this environment variable" : "these environment variables") + " for this workbench: " +
       keys.map(function (k) { return esc(k) + ' = <span class="mono">' + esc(env[k]) + "</span>"; }).join(", ") +
-      " (the JSON holds it).</p>";
+      " (the JSON holds " + (keys.length === 1 ? "it" : "them") + ").</p>";
     return h;
   }
   function loadConnect() {
@@ -185,10 +186,14 @@
     EXR.api("agent/connect").then(function (r) { A.connect = r; }, function () { A.connect = { failed: true }; })
       .then(render);
   }
-  function said(text) {
+  function said(text) {                                // only the message changes: focus and a selection stay
+    function put() {
+      var el = document.querySelector("#agent-ctl .agentcopied");
+      if (el) el.textContent = A.copied;
+    }
     A.copied = text;
-    render();
-    setTimeout(function () { if (A.copied === text) { A.copied = ""; render(); } }, 4000);
+    put();
+    setTimeout(function () { if (A.copied === text) { A.copied = ""; put(); } }, 4000);
   }
   function copyText(text, done) {
     function byHand() {                                // no clipboard access: an old way, then the user's own copy

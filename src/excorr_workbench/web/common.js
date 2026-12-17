@@ -107,12 +107,16 @@ EXR.renderNav = function () {
   EXR.headPad();
 };
 
-/* the top bar stays in view on the scrolling pages (app.css): what the page scrolls to (a section, a row) stops
-   below it, not under it */
+/* the height of the top bar (it wraps to a second line in a narrow window): the agent's notes start below it
+   (agent.css), and on the scrolling pages, where the bar stays in view (app.css), what the page scrolls to (a
+   section, a row) stops below it, not under it */
 EXR.headPad = function () {
   var head = document.querySelector("header.top");
-  if (!head || !document.body || !document.body.classList.contains("scroll")) return;
-  document.documentElement.style.scrollPaddingTop = (head.offsetHeight + 6) + "px";
+  if (!head || !document.body) return;
+  document.documentElement.style.setProperty("--head-h", head.offsetHeight + "px");
+  if (document.body.classList.contains("scroll")) {
+    document.documentElement.style.scrollPaddingTop = (head.offsetHeight + 6) + "px";
+  }
 };
 window.addEventListener("resize", function () { EXR.headPad(); });
 

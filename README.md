@@ -236,8 +236,8 @@ one's own beside the data. An agent (Claude Desktop,
   import (label = campaign name, origin `campaign:<id>`) through the duplicate check of *Your data*; they are then
   counted through your samples, not twice, as long as your samples hold them (after the import is removed there,
   they count in the campaign again and can be added again). *Export* writes the measured results as .csv or .xlsx;
-  its columns `entered_by` and `changed_by` say "agent" when an agent entered the value or changed it last (empty
-  for you).
+  its columns `entered_by` and `changed_by` say "agent" when an agent entered the value or changed it at any time
+  (empty for you).
 - Evaluation: every measured proposal is compared with the prediction stored when it was proposed (mean, the
   model's SD without the measurement scatter and, for newer proposals, the 90 % interval for a new measurement), per
   round and over all rounds (bias, mean absolute error, RMSE, the share inside the interval, the rank correlation

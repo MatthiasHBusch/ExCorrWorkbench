@@ -41,6 +41,7 @@ guard decides those too (e.g. the page Predict, which prepares its models on loa
 import json
 import logging
 import math
+import os
 import pathlib
 import secrets
 import shlex
@@ -120,16 +121,19 @@ MCP_MODULE = "excorr_workbench.mcp_server"
 MCP_NAME = "excorr-workbench"                    # the server's name in a client's configuration
 CLIENTS = (("Claude Desktop", "https://claude.com/download"),
            ("CTXAgent", "https://github.com/MatthiasHBusch/CTXAgent"))
+FOLDER_VARS = ("EXCORR_WORKBENCH_CONFIG", "EXCORR_WORKBENCH_CACHE", "EXCORR_WORKBENCH_DATA_DIR")   # config.py
 
 
 def mcp_command() -> dict:
     """How an MCP client (Claude Desktop, CTXAgent) starts this workbench's MCP server: the program, its arguments
-    and, from a source checkout, the environment it needs. The agent menu of the pages shows `line` and copies it;
-    `json` is the same as an entry of Claude Desktop's configuration file.
+    and the environment variables it needs beside them (`env`, mostly empty). The agent menu of the pages shows
+    `line` and copies it; `json` is the same as an entry of Claude Desktop's configuration file.
     The program is the Python that runs the workbench: python.exe, never pythonw.exe (the client talks to the server
     over stdin and stdout). In a Windows installation that Python is started isolated (-I), as docs/agent.md says.
     Where the package is not inside the Python's own folders (a checkout started with run_dev.py, an editable
-    install), PYTHONPATH names the folder that holds it, so that the client starts this very code."""
+    install, an install outside the environment), PYTHONPATH names the folder that holds it, so that the client
+    starts this very code. A workbench started with its folders set by environment variables (FOLDER_VARS) hands
+    them on, so that the server reads the same settings and data as the app."""
     from . import launcher
     exe = pathlib.Path(sys.executable)
     if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
@@ -144,6 +148,7 @@ def mcp_command() -> dict:
             src.relative_to(pathlib.Path(sys.prefix).resolve())
         except ValueError:
             env = {"PYTHONPATH": str(src)}
+    env.update({k: os.environ[k] for k in FOLDER_VARS if os.environ.get(k)})
     argv = [str(exe)] + args
     entry = {"command": str(exe), "args": args}
     if env:

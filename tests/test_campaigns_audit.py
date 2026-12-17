@@ -1,4 +1,4 @@
-"""The points of the audit of 56763e2 (wb_campaigns_audit_findings.md), one test or more each: A, B (files edited by
+"""Campaigns, points of a review of the first version, one test or more each: A, B (files edited by
 hand), 1 (diversity of a batch), 2 (the check with few papers), 3 (a job racing a change), 4 (transfer after the
 import was removed), 5 (wrongly typed files), 7 (numbers), 8 (map speed), 9 (map layers), 10 (GETs never write),
 and the later points (a job of a deleted campaign, model pruning, the compact ranker)."""

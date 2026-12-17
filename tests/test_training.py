@@ -385,7 +385,7 @@ def test_the_routes(ds, monkeypatch, table_file):
 
 
 # =============================================================================================== (7) the state machine
-# The audit of a79fae4 (findings 1-4): each test below failed on that commit. The fits are gated with events, never
+# Four cases a review found in the first version of the background refit. The fits are gated with events, never
 # synchronised by sleeping; every wait has a timeout, so a bug makes a test fail, not hang.
 def gated_fits(monkeypatch, gates=None, started=None, fail=None):
     """Service._fit with, for sets with own rows, an event to wait for per model (gates), an event set when that fit
@@ -421,7 +421,7 @@ def ev(n=1):
     return [threading.Event() for _ in range(n)] if n > 1 else threading.Event()
 
 
-def test_finding1_an_abandoned_set_never_satisfies_another(ds, monkeypatch):
+def test_an_abandoned_set_never_satisfies_another(ds, monkeypatch):
     """B (own samples) fits knn, then gp; while gp runs the samples are switched off: the loop returns to the ready
     set A and fits gp and rf for A. On a79fae4 the "done" step model:gp of B counted for A: endless loop."""
     s = ready_service(ds, monkeypatch)
@@ -445,7 +445,7 @@ def test_finding1_an_abandoned_set_never_satisfies_another(ds, monkeypatch):
     assert (s.build, "gp") in log and (s.build, "rf") in log
 
 
-def test_finding2_a_failed_fit_keeps_the_ready_set(ds, monkeypatch):
+def test_a_failed_fit_keeps_the_ready_set(ds, monkeypatch):
     """gp fails for sets with own rows: the ready set (knn and gp) stays and keeps answering with both models, the
     status says why, and an empty POST /api/predict/training retries. On a79fae4 the own set replaced it without gp."""
     s = ready_service(ds, monkeypatch, ("knn", "gp"))
@@ -474,7 +474,7 @@ def test_finding2_a_failed_fit_keeps_the_ready_set(ds, monkeypatch):
     assert st["ready_models"] == ["gp", "knn"]
 
 
-def test_finding3_one_thread_only_the_owner_clears_the_flag(ds, monkeypatch):
+def test_one_thread_only_the_owner_clears_the_flag(ds, monkeypatch):
     """A thread that has finished its work but not yet ended must not clear the flag of the thread started after
     it. On a79fae4 it did, and the next change started a second thread."""
     s = ready_service(ds, monkeypatch)
@@ -509,7 +509,7 @@ def test_finding3_one_thread_only_the_owner_clears_the_flag(ds, monkeypatch):
     assert st["training"]["ready_id"] == training.build(s.d, {"own_factor": 9}).id
 
 
-def test_finding4_a_failed_reference_leaves_no_phantom_refit(ds, monkeypatch):
+def test_a_failed_reference_leaves_no_phantom_refit(ds, monkeypatch):
     """The reference of the own set fails: no pending set is left (preparing_id None while nothing prepares), the
     status says why, no model of that set is fitted, and asking again retries. On a79fae4 preparing_id stayed set."""
     s = ready_service(ds, monkeypatch)
@@ -686,7 +686,7 @@ def test_an_own_alloy_without_a_base_metal_gives_no_base_metal(d):
     assert "sonderwerkstoff 7" not in predict.vocabulary(ts.frame)["alloys"]
 
 
-# =============================================================================================== (9) second review
+# =============================================================================================== (9) the settings file under load
 def test_config_reads_and_saves_under_concurrent_writes():
     """Tight readers against repeated saves for about 2 s: no read falls back to the defaults, no save fails, and
     the other keys of config.json stay (on Windows a read during os.replace fails for a moment: retried)."""

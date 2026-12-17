@@ -1,4 +1,4 @@
-"""Fixes of the third review round: a value an agent corrected keeps its mark when it is added to your data; a pool
+"""Points of a third review: a value an agent corrected keeps its mark when it is added to your data; a pool
 table that cannot be written after the round was stored does not undo the round; a measured salt keeps its acid out
 of the batch (the parent structure), before and during a job; the exports say who entered and who changed a value.
 (The mailer's stop is tested in test_mailer.py, the agent's file question in test_agent.py.)"""
@@ -14,7 +14,7 @@ ACID = "CCCCCCCCCCCCCCCC(=O)O"
 SALT = "CCCCCCCCCCCCCCCC(=O)[O-].[Na+]"
 
 
-# ============================================================================================== finding 1
+# ============================================================================================== an agent's correction is marked
 def test_a_value_the_agent_corrected_is_marked_in_your_data(data, stub):
     """The user enters 50 %, an agent corrects it to 51 %, the user transfers: the sample and the import say so."""
     cid = new(data, settings={"model": "stub", "batch_size": 1})
@@ -50,7 +50,7 @@ def test_an_agent_correction_stays_marked_after_a_user_correction(data, stub):
     assert b["by_agent"] == 2 and "2 of these 3 values were entered or corrected by an agent" in b["note"]
 
 
-# ============================================================================================== finding 3
+# ============================================================================================== a pool table that cannot be written
 def test_a_pool_write_failure_after_the_round_is_stored(data, stub, monkeypatch):
     """campaign.json is written, then pool.parquet cannot be: the job is done, the round stays, the message says
     that the pool table keeps the earlier ranking; the pool table and a later ranking still work."""
@@ -84,7 +84,7 @@ def test_a_pool_write_failure_after_the_round_is_stored(data, stub, monkeypatch)
     assert campaigns.read_pool(cid)["ranked_round"].dropna().unique().tolist() == [2]
 
 
-# ============================================================================================== finding 5
+# ============================================================================================== the parent structure of a result
 def test_a_measured_salt_keeps_its_acid_out_of_the_batch(data, stub):
     """Before a job: a result for the sodium salt stops its acid (same parent structure), counted in `skipped`; the
     result is not linked to the acid's open proposal (the exact structure only)."""
@@ -165,7 +165,7 @@ def test_a_salt_measured_during_a_longer_job_drops_only_its_acid(data, stub, mon
     assert [x["smiles"] for x in dropped] == [ACID] and "same parent structure" in dropped[0]["reason"]
 
 
-# ============================================================================================== finding 7
+# ============================================================================================== who entered, who changed
 def test_the_exports_say_who_entered_and_who_changed(data, stub, tmp_path):
     cid = new(data, settings={"model": "stub", "batch_size": 3, "strategy": "exploitation"})
     Stub.MEAN = {"CCCCCCCCCCCCCCCCN": 2.0, "CCCCCCCCCCCCCCCCCN": 1.5, "CCO": 1.0}
@@ -176,6 +176,13 @@ def test_the_exports_say_who_entered_and_who_changed(data, stub, tmp_path):
     campaigns.add_result(cid, 60, "IE", proposal=ps[1]["id"], by="agent")         # agent, then user
     campaigns.edit_result(cid, "r2", 61, "IE")
     campaigns.add_result(cid, 70, "IE", proposal=ps[2]["id"])                     # user only
+    out = campaigns.export(cid, tmp_path / "results.csv")
+    first = pd.read_csv(out, encoding="utf-8-sig", keep_default_na=False)
+    campaigns.edit_result(cid, "r1", 52, "IE")                                    # r1: user, agent, user again
+    assert campaigns._read(cid)["results"][0]["changed_by"] == "user"             # the last change is the user's,
+    again = pd.read_csv(campaigns.export(cid, tmp_path / "again.csv"), encoding="utf-8-sig", keep_default_na=False)
+    assert again[["entered_by", "changed_by"]].values.tolist() == first[["entered_by", "changed_by"]].values.tolist()
+    campaigns.edit_result(cid, "r1", 51, "IE")                                    # and the agent's stays said
     out = campaigns.export(cid, tmp_path / "results.csv")
     df = pd.read_csv(out, encoding="utf-8-sig", keep_default_na=False)
     assert list(df.columns) == campaigns.EXPORT_COLS

@@ -245,6 +245,7 @@ def test_the_menu_gets_the_command_of_the_mcp_server(c, monkeypatch, tmp_path):
     import subprocess
     import sys
     from excorr_workbench import launcher
+    folders = {k: os.environ[k] for k in agent.FOLDER_VARS if os.environ.get(k)}     # the test's own folders
     r = c.get("/api/agent/connect").json()
     assert r["args"][-2:] == ["-m", "excorr_workbench.mcp_server"] and r["command"] in r["line"]
     assert r["line"].endswith(" ".join(r["args"])) and r["name"] == "excorr-workbench"
@@ -253,8 +254,8 @@ def test_the_menu_gets_the_command_of_the_mcp_server(c, monkeypatch, tmp_path):
     assert entry["command"] == r["command"] and entry["args"] == r["args"] and entry.get("env", {}) == r["env"]
     assert {x["name"]: x["url"] for x in r["clients"]}["CTXAgent"] == "https://github.com/MatthiasHBusch/CTXAgent"
     assert refused(c.get("/api/agent/connect", headers=AG))["needs"] == agent.NEVER          # not for agents
-    # the command starts this very code: the server answers with its version
-    env = {**os.environ, **r["env"]}
+    # the command starts this very code, without what the test's own environment adds for Python
+    env = {**{k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}, **r["env"]}
     out = subprocess.run([r["command"], *r["args"], "--version"], capture_output=True, text=True, env=env, timeout=120)
     assert out.returncode == 0 and out.stdout.strip() == f"excorr-workbench-mcp {excorr_workbench.__version__}", out
     # a Windows installation: its python.exe beside pythonw.exe, isolated, no environment; a folder with a space
@@ -267,15 +268,32 @@ def test_the_menu_gets_the_command_of_the_mcp_server(c, monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "win32")
     r = agent.mcp_command()
     assert r["command"] == str(runtime / "python.exe") and r["args"] == ["-I", "-m", "excorr_workbench.mcp_server"]
-    assert r["env"] == {} and r["installed"] and "env" not in json.loads(r["json"])["mcpServers"]["excorr-workbench"]
+    assert r["env"] == folders and r["installed"]
+    assert json.loads(r["json"])["mcpServers"]["excorr-workbench"].get("env", {}) == folders
     assert r["line"] == f'"{runtime / "python.exe"}" -I -m excorr_workbench.mcp_server'
     # a source folder outside the Python's own folders: PYTHONPATH names the folder that holds the package
     monkeypatch.setattr(launcher, "installation_folder", lambda: None)
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "elsewhere"))
     r = agent.mcp_command()
     src = pathlib.Path(excorr_workbench.__file__).resolve().parent.parent
-    assert r["env"] == {"PYTHONPATH": str(src)} and r["args"] == ["-m", "excorr_workbench.mcp_server"]
+    assert r["env"] == {"PYTHONPATH": str(src), **folders} and r["args"] == ["-m", "excorr_workbench.mcp_server"]
     assert json.loads(r["json"])["mcpServers"]["excorr-workbench"]["env"] == r["env"] and not r["installed"]
+    # a package inside the Python's own folders (a normal installation with pip): no environment
+    monkeypatch.setattr(sys, "prefix", str(src.parent))
+    assert agent.mcp_command()["env"] == folders
+    # folders set by environment variables are handed on, so that the server reads what the app reads; none: none
+    monkeypatch.setenv("EXCORR_WORKBENCH_CACHE", str(tmp_path / "cache folder"))
+    assert agent.mcp_command()["env"]["EXCORR_WORKBENCH_CACHE"] == str(tmp_path / "cache folder")
+    for k in agent.FOLDER_VARS:
+        monkeypatch.delenv(k, raising=False)
+    r = agent.mcp_command()
+    assert r["env"] == {} and "env" not in json.loads(r["json"])["mcpServers"]["excorr-workbench"]
+    # outside Windows the line is quoted for a POSIX shell
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "executable", "/opt/my env/bin/python")
+    r = agent.mcp_command()
+    exe = str(pathlib.Path("/opt/my env/bin/python"))                         # on Windows pathlib turns the slashes
+    assert r["command"] == exe and r["line"] == f"'{exe}' -m excorr_workbench.mcp_server"
 
 
 def test_every_route_has_a_rule():
@@ -736,7 +754,7 @@ def test_the_tools_through_the_protocol(c, ds):
     anyio.run(session)
 
 
-# ============================================================================================== audit of stage 4
+# ============================================================================================== edge cases of the agent's requests
 def test_an_empty_agent_header_is_the_agent(c):
     set_level(c, "off")
     r = c.get("/api/campaigns", headers={"X-ExCorr": "1", "X-ExCorr-Agent": ""})

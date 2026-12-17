@@ -352,7 +352,7 @@ def test_the_page_is_in_the_navigation(client):
     assert client.get("/own.html").status_code == 200 and client.get("/own.js").status_code == 200
 
 
-# =============================================================================================== audit fixes
+# =============================================================================================== files held, damaged or changed underneath
 def test_a_store_file_held_by_another_program_is_never_taken_for_damaged(client, dataset, monkeypatch):
     t = table(["SMILES", "IE"], [[BTA, "92"], ["NC(N)=S", "50"]])
     own.add(t, {"isomeric_SMILES": 0, "IE": 1}, dataset.df)
