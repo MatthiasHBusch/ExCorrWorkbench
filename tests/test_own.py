@@ -785,11 +785,12 @@ def test_one_rule_for_usable_samples_when_sending(dataset, no_mail):
     s.loc[s["isomeric_SMILES"] == "CCO", "IE"] = np.nan
     own._write_samples(s)
     p = own.prepare_send()
-    assert p["samples"] == 1 == int(training.usable(own.samples()).sum())
-    assert sorted((x["reason"], x["count"]) for x in p["left_out"]) == [("IE above 100 %", 1),
-                                                                         ("no finite IE value", 1)]
+    # a value above 100 % is attached as stored (the authors sort such values out); the models do not train on it
+    assert own.ABOVE_100 in training._reasons(own.samples())
+    assert p["samples"] == 2 and p["above_100"] == 1 and int(training.usable(own.samples()).sum()) == 1
+    assert [(x["reason"], x["count"]) for x in p["left_out"]] == [("no finite IE value", 1)]
     x = pd.read_excel(own.outbox_dir() / p["file"], dtype=str, keep_default_na=False)
-    assert x["isomeric_SMILES"].tolist() == [BTA]
+    assert x["isomeric_SMILES"].tolist() == [BTA, "NC(N)=S"] and [float(v) for v in x["IE"]] == [92.0, 120.0]
 
 
 def test_leaving_out_the_labels_empties_the_messages_too(dataset, no_mail):

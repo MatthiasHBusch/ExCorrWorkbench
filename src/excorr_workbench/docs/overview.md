@@ -120,7 +120,7 @@ duplicate.
 
 The authors of ExCorr 2.0 would be glad to receive data for a later release. *Send to the authors...* (all your
 samples) or *send...* next to one import first shows what would be attached: your samples that have a readable
-structure and a value of at most 100 % (as for the models), in the column names of ExCorr 2.0, with the label and file name of each import, the row
+structure and a finite value (a value above 100 %, which the models do not train on, goes along as stored and is counted), in the column names of ExCorr 2.0, with the label and file name of each import, the row
 numbers in your file and how the values were read (never the folder of your files; the labels, file names and
 these messages can be left out), and the text of the mail, which you can change. The attachment is an Excel file in the folder
 `own\outbox` (the 20 newest are kept; each can be deleted on the page). The button then opens a mail to

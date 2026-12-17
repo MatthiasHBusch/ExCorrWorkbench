@@ -1835,11 +1835,15 @@ def delete_outbox(name) -> None:
     p.unlink()
 
 
-def _usable_reasons(df: pd.DataFrame) -> list[str]:
-    """Per stored sample: why it is not attached ("" if it is). One rule with the training, the data view and the
-    map (training._reasons): a readable structure and a finite IE of at most 100 %."""
+ABOVE_100 = "IE above 100 %"   # training._reasons' word for it (a test holds the two together)
+
+
+def _send_reasons(df: pd.DataFrame) -> list[str]:
+    """Per stored sample: why it is not attached ("" if it is): no readable structure or no finite IE, in the
+    words of training._reasons. A value above 100 % IS attached as it stands: the models here do not train on
+    it, but the authors want to see such values and sort them out themselves."""
     from . import training
-    return list(training._reasons(df)) if len(df) else []
+    return ["" if r == ABOVE_100 else r for r in training._reasons(df)] if len(df) else []
 
 
 def mail_text(n: int, version: str, build: str) -> tuple[str, str]:
@@ -1859,8 +1863,9 @@ def mail_text(n: int, version: str, build: str) -> tuple[str, str]:
 
 def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", build: str = "") -> dict:
     """Writes the attachment of a mail to the authors: the usable samples (of these imports; all when None) as
-    .xlsx in ExCorr 2.0 column names into the outbox (outbox_dir(); the OUTBOX_KEEP newest are kept). Returns what
-    the page shows before the mail is opened: file, folder, counts, what is left out and why, the first rows, the
+    .xlsx in ExCorr 2.0 column names into the outbox (outbox_dir(); the OUTBOX_KEEP newest are kept). Usable here
+    means a readable structure and a finite IE; values above 100 % go along and are counted (`above_100`). Returns
+    what the page shows before the mail is opened: file, folder, counts, what is left out and why, the first rows, the
     bookkeeping that goes along, the recipient and the proposed subject and body. Sends nothing."""
     df = samples()
     if batch_ids is not None:
@@ -1870,7 +1875,7 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
         if missing:
             raise KeyError(missing[0])
         df = df[df["batch"].astype(str).isin(ids)]
-    reasons = _usable_reasons(df) if len(df) else []
+    reasons = _send_reasons(df) if len(df) else []
     left: dict = {}
     for r in reasons:
         if r:
@@ -1879,7 +1884,8 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
     if not len(keep):
         raise ValueError("There is no sample to send: " + (
             ("none is stored yet." if batch_ids is None else "the chosen imports hold none.") if not len(df) else
-            "none of them has a readable structure and a value of at most 100 %."))
+            "none of them has a readable structure and a finite value."))
+    above = int((pd.to_numeric(keep["IE"], errors="coerce") > 100).sum())
     out = _export_frame(keep, anonymous)
     d = outbox_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -1895,7 +1901,7 @@ def prepare_send(batch_ids=None, anonymous: bool = False, version: str = "", bui
     head = out.head(SEND_PREVIEW)
     return {"file": p.name, "folder": str(d), "samples": int(len(out)), "selected": int(len(df)),
             "batches": None if batch_ids is None else sorted({str(b) for b in batch_ids}),
-            "left_out": [{"reason": r, "count": c} for r, c in left.items()],
+            "left_out": [{"reason": r, "count": c} for r, c in left.items()], "above_100": above,
             "columns": list(out.columns), "rows": [[py(v) for v in r] for r in head.itertuples(index=False)],
             "anonymous": bool(anonymous), "bookkeeping": SEND_BOOKKEEPING, "emptied": list(ANONYMOUS_EMPTY),
             "anonymous_text": ANONYMOUS_TEXT,

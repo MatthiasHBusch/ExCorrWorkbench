@@ -132,8 +132,8 @@ use it through MCP.
   parse is kept as a `*.damaged-*` copy, and the page lists such copies. Batches are listed, shown and removed; all
   samples are exported to exactly the chosen file, .csv or .xlsx, in ExCorr 2.0 column names.
 - Sending to the authors (`mailer.py`): *Send to the authors…* (all samples) or *send…* (one import) shows what
-  would be attached (the usable samples, a readable structure and a value of at most 100 %, as for the training,
-  in ExCorr 2.0 column names, with the label and file name of the import, the row numbers and the messages; never
+  would be attached (the samples with a readable structure and a finite value; values above 100 %, which the
+  models do not train on, go along as stored and are counted; in ExCorr 2.0 column names, with the label and file name of the import, the row numbers and the messages; never
   the folder of the original file; labels, file names and messages can be left out) and the text of the mail, which can be edited. The attachment is written
   as `.xlsx` into `own/outbox` (the 20 newest kept, each can be deleted). The button opens a mail to
   `matthias.busch@tuhh.de` (`own.CONTACT_EMAIL`) in the user's own mail program: Simple MAPI on Windows (in a child

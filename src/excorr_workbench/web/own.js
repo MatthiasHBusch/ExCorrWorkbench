@@ -839,7 +839,12 @@
     var r = SEND, box = document.getElementById("sendview");
     var left = r.left_out.length ? " " + plural(r.selected - r.samples, "sample") + " left out: " +
       r.left_out.map(function (x) { return esc(x.reason) + " (" + esc(x.count) + ")"; }).join(", ") +
-      " (only samples with a readable structure and a value of at most 100 % are attached)." : "";
+      " (only samples with a readable structure and a finite value are attached)." : "";
+    if (r.above_100) {
+      left += " " + plural(r.above_100, "attached value") + " above 100 %: " +
+        (r.above_100 > 1 ? "they go" : "it goes") + " along as stored; the models here do not train on " +
+        (r.above_100 > 1 ? "them" : "it") + ".";
+    }
     box.innerHTML = "<h2>Send to the authors" + (r.batches ? ": one import" : ": all your samples") + "</h2>" +
       "<p>To: <b>" + esc(r.to_name) + "</b> &lt;" + esc(r.to) + "&gt;</p>" +
       "<p>Attached: " + '<span class="mono">' + esc(r.file) + "</span> with " + plural(r.samples, "sample") +
