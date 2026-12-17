@@ -104,7 +104,17 @@ EXR.renderNav = function () {
   el.innerHTML = EXR.NAV.map(function (p) {
     return '<a href="' + p[0] + '"' + (p[0] === here ? ' class="active"' : "") + ">" + EXR.esc(p[1]) + "</a>";
   }).join("");
+  EXR.headPad();
 };
+
+/* the top bar stays in view on the scrolling pages (app.css): what the page scrolls to (a section, a row) stops
+   below it, not under it */
+EXR.headPad = function () {
+  var head = document.querySelector("header.top");
+  if (!head || !document.body || !document.body.classList.contains("scroll")) return;
+  document.documentElement.style.scrollPaddingTop = (head.offsetHeight + 6) + "px";
+};
+window.addEventListener("resize", function () { EXR.headPad(); });
 
 EXR.renderFooter = function (meta) {
   var f = document.getElementById("footer");

@@ -6,6 +6,10 @@ the workbench runs, the agent can also work beside you in it: see what your page
 filters to show you something, add your own measurements, and lead you through an active-learning campaign. How far
 it may go is your choice, in the header of every page (section "What the agent may do").
 
+The link is an MCP server, so other MCP clients can use it as well. One of them is [CTXAgent](https://github.com/MatthiasHBusch/CTXAgent), a
+desktop agent that manages its own context; the agent link is currently tried with it during development. The
+section "Connecting an agent" says how to set either up.
+
 ## How to ask
 
 Ask as you would ask a colleague who has the database open:
@@ -131,6 +135,22 @@ the authors stays your step on the page Your data.
 What the tools return becomes part of your conversation with Claude and is sent to Anthropic like anything else you
 type. Make sure your use of Claude is allowed for the data and the questions you bring.
 
+## Connecting an agent
+
+An agent reaches the workbench through its MCP server: a program that the agent's app (the MCP client) starts on
+this computer and talks to. The menu **Agent: …** in the header of every page shows the command that starts it,
+under "Connect an agent". **Copy to clipboard** copies the command line; "copy as JSON for Claude Desktop" copies
+the same server as an entry of Claude Desktop's configuration file.
+
+- **Claude Desktop:** the next section.
+- **[CTXAgent](https://github.com/MatthiasHBusch/CTXAgent)** (a desktop app for Windows and Linux): in its Tools tab, add an MCP server
+  with the copied command, connect it there, and tick the tools you want for a chat. Its page `app/MCP_SERVERS.md`
+  has the details.
+- **Another MCP client:** give it the command as a server it starts itself (stdio).
+
+A workbench started from a source folder (not installed) needs `PYTHONPATH` beside the command; the menu says so
+and the JSON holds it.
+
 ## Setting up Claude Desktop
 
 ### With the bundle
@@ -168,6 +188,10 @@ the file does not expand `%...%`), and quit and restart Claude Desktop (also fro
   }
 }
 ```
+
+The menu **Agent: …** of the workbench copies this entry with your installation folder filled in ("copy as JSON for
+Claude Desktop"). If the file has entries already, add the server `excorr-workbench` to its `mcpServers` instead of
+replacing the file's content.
 
 Without `--data` the server takes the release the workbench downloaded into the data folder (or the file chosen in
 the web app). While Claude Desktop runs this server, the installer and the uninstaller ask you to quit Claude Desktop

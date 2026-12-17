@@ -33,9 +33,10 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 3p
 .pill.unk { background: var(--unk-bg); color: var(--unk); }
 .pill.acc { background: var(--accent-bg); color: var(--accent); }
 
-/* top bar and footer */
+/* top bar and footer. The bar stays at the top of the window when a page scrolls (body.scroll, predict.css); above
+   the page's own layers and the agent's notes (agent.css), so that the agent menu opens over them. */
 header.top { display: flex; align-items: center; gap: 12px; padding: 6px 12px; background: var(--panel);
-  border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  border-bottom: 1px solid var(--line); flex-wrap: wrap; position: sticky; top: 0; z-index: 950; }
 header.top h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
 header.top .grow { flex: 1; }
 footer.stamp { padding: 4px 12px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--line);

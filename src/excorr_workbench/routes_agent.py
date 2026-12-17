@@ -53,6 +53,14 @@ def post_level(q: LevelQ, request: Request):
     return _level_answer()
 
 
+@router.get("/connect")
+def connect(request: Request):
+    """How an MCP client starts this workbench's MCP server (agent.mcp_command): shown and copied by the agent menu
+    of the pages; a page's own request."""
+    _pages_only(request)
+    return agent.mcp_command()
+
+
 # ---------------------------------------------------------------------------------------------- the state
 @router.get("/state")
 def state(request: Request):

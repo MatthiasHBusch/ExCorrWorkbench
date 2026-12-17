@@ -3,6 +3,8 @@ level, the page sessions and their commands, the rule for files, the activity li
 tool of agent_tools.py against the app in-process (FastAPI's TestClient), and one campaign led through the tools from
 its creation to the transfer at level run, refused at the right steps at the lower levels."""
 import json
+import os
+import pathlib
 import re
 import threading
 import time
@@ -10,6 +12,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+import excorr_workbench
 from excorr_workbench import agent, agent_tools, campaigns, config, files, mcp_server, own, routes_campaigns, \
     routes_map, server
 from excorr_workbench.data import Dataset
@@ -234,6 +237,45 @@ def test_the_level_is_set_by_the_page_only(c, app):
     assert c.get("/api/agent/level", headers=AG).json()["level"] == "edit"               # agents may read it
     entries = c.get("/api/agent/activity", headers=H).json()["entries"]
     assert [e["outcome"] for e in entries] == ["done", "refused"] and entries[1]["text"].startswith("Refused")
+
+
+def test_the_menu_gets_the_command_of_the_mcp_server(c, monkeypatch, tmp_path):
+    """The agent menu copies how an MCP client starts the server: python.exe (never pythonw.exe), isolated in a
+    Windows installation, with PYTHONPATH from a source folder; a page's own request."""
+    import subprocess
+    import sys
+    from excorr_workbench import launcher
+    r = c.get("/api/agent/connect").json()
+    assert r["args"][-2:] == ["-m", "excorr_workbench.mcp_server"] and r["command"] in r["line"]
+    assert r["line"].endswith(" ".join(r["args"])) and r["name"] == "excorr-workbench"
+    assert pathlib.Path(r["command"]).is_file() and pathlib.Path(r["command"]).name.lower() != "pythonw.exe"
+    entry = json.loads(r["json"])["mcpServers"]["excorr-workbench"]
+    assert entry["command"] == r["command"] and entry["args"] == r["args"] and entry.get("env", {}) == r["env"]
+    assert {x["name"]: x["url"] for x in r["clients"]}["CTXAgent"] == "https://github.com/MatthiasHBusch/CTXAgent"
+    assert refused(c.get("/api/agent/connect", headers=AG))["needs"] == agent.NEVER          # not for agents
+    # the command starts this very code: the server answers with its version
+    env = {**os.environ, **r["env"]}
+    out = subprocess.run([r["command"], *r["args"], "--version"], capture_output=True, text=True, env=env, timeout=120)
+    assert out.returncode == 0 and out.stdout.strip() == f"excorr-workbench-mcp {excorr_workbench.__version__}", out
+    # a Windows installation: its python.exe beside pythonw.exe, isolated, no environment; a folder with a space
+    runtime = tmp_path / "ExCorr Workbench" / "runtime"
+    runtime.mkdir(parents=True)
+    for name in ("python.exe", "pythonw.exe"):
+        (runtime / name).write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(runtime / "pythonw.exe"))
+    monkeypatch.setattr(launcher, "installation_folder", lambda: runtime.parent)
+    monkeypatch.setattr(sys, "platform", "win32")
+    r = agent.mcp_command()
+    assert r["command"] == str(runtime / "python.exe") and r["args"] == ["-I", "-m", "excorr_workbench.mcp_server"]
+    assert r["env"] == {} and r["installed"] and "env" not in json.loads(r["json"])["mcpServers"]["excorr-workbench"]
+    assert r["line"] == f'"{runtime / "python.exe"}" -I -m excorr_workbench.mcp_server'
+    # a source folder outside the Python's own folders: PYTHONPATH names the folder that holds the package
+    monkeypatch.setattr(launcher, "installation_folder", lambda: None)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "elsewhere"))
+    r = agent.mcp_command()
+    src = pathlib.Path(excorr_workbench.__file__).resolve().parent.parent
+    assert r["env"] == {"PYTHONPATH": str(src)} and r["args"] == ["-m", "excorr_workbench.mcp_server"]
+    assert json.loads(r["json"])["mcpServers"]["excorr-workbench"]["env"] == r["env"] and not r["installed"]
 
 
 def test_every_route_has_a_rule():

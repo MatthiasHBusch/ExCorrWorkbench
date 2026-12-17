@@ -4,8 +4,8 @@ A local application for ExCorr 2.0, the database of corrosion modulators (inhibi
 metals, with medium, conditions, method and source). It runs on the user's computer and opens in the browser: find
 what is known about a compound, a class or a material, compare values inside one paper, map the chemical space,
 predict for new structures and conditions with the uncertainty of each prediction, and keep measurements of
-one's own beside the data. An agent (Claude Desktop) can
-use it through MCP.
+one's own beside the data. An agent (Claude Desktop,
+[CTXAgent](https://github.com/MatthiasHBusch/CTXAgent) or another MCP client) can use it through MCP.
 
 **Status: in development.** The data are not part of this repository; they are the ExCorr 2.0 release
 ([github.com/MatthiasHBusch/ExCorr2.0](https://github.com/MatthiasHBusch/ExCorr2.0)), which the workbench downloads.
@@ -73,7 +73,9 @@ use it through MCP.
   allows it in the page (or chose it in an open dialog of the workbench). This is a rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
   the local API directly acts as the user. Details in `docs/agent.md`.
 - Documentation for chemists and the agent in `src/excorr_workbench/docs/` (overview, data, limits, workflows,
-  agent); setting up Claude Desktop is in `docs/agent.md`.
+  agent); connecting an agent (Claude Desktop, [CTXAgent](https://github.com/MatthiasHBusch/CTXAgent)) is in
+  `docs/agent.md`. The menu *Agent* in the header of the pages shows the command that starts the MCP server and
+  copies it to the clipboard.
 - Claude Desktop bundle: `python mcpb/build.py` builds `dist/excorr-workbench-<version>.mcpb` (see `mcpb/README.md`).
 
 ## Predictions
@@ -365,7 +367,9 @@ instead of the window, put `"window": false` into `%APPDATA%\ExCorrWorkbench\con
 what else is in it).
 
 Claude Desktop (agent link): the installation has no command `excorr-workbench-mcp`; point Claude Desktop at
-`<installation folder>\runtime\python.exe -I -m excorr_workbench.mcp_server` (`docs/agent.md`).
+`<installation folder>\runtime\python.exe -I -m excorr_workbench.mcp_server` (`docs/agent.md`). The menu
+*Agent* in the header of the pages shows this command with the folder filled in and copies it to the clipboard.
+Other MCP clients take the same command, for example [CTXAgent](https://github.com/MatthiasHBusch/CTXAgent).
 
 Where things are kept (not in the installation folder):
 

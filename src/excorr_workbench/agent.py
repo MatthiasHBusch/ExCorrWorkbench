@@ -41,7 +41,11 @@ guard decides those too (e.g. the page Predict, which prepares its models on loa
 import json
 import logging
 import math
+import pathlib
 import secrets
+import shlex
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -109,6 +113,45 @@ def set_level(value: str) -> str:
         raise ValueError(f"The level must be one of {', '.join(LEVELS)}.")
     config.update(lambda cfg: cfg.__setitem__(KEY, value))
     return value
+
+
+# ---------------------------------------------------------------------------------------------- the MCP command
+MCP_MODULE = "excorr_workbench.mcp_server"
+MCP_NAME = "excorr-workbench"                    # the server's name in a client's configuration
+CLIENTS = (("Claude Desktop", "https://claude.com/download"),
+           ("CTXAgent", "https://github.com/MatthiasHBusch/CTXAgent"))
+
+
+def mcp_command() -> dict:
+    """How an MCP client (Claude Desktop, CTXAgent) starts this workbench's MCP server: the program, its arguments
+    and, from a source checkout, the environment it needs. The agent menu of the pages shows `line` and copies it;
+    `json` is the same as an entry of Claude Desktop's configuration file.
+    The program is the Python that runs the workbench: python.exe, never pythonw.exe (the client talks to the server
+    over stdin and stdout). In a Windows installation that Python is started isolated (-I), as docs/agent.md says.
+    Where the package is not inside the Python's own folders (a checkout started with run_dev.py, an editable
+    install), PYTHONPATH names the folder that holds it, so that the client starts this very code."""
+    from . import launcher
+    exe = pathlib.Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        exe = exe.with_name("python.exe")
+    args, env = ["-m", MCP_MODULE], {}
+    installed = launcher.installation_folder() is not None
+    if installed:
+        args = ["-I"] + args
+    else:
+        src = pathlib.Path(__file__).resolve().parent.parent
+        try:
+            src.relative_to(pathlib.Path(sys.prefix).resolve())
+        except ValueError:
+            env = {"PYTHONPATH": str(src)}
+    argv = [str(exe)] + args
+    entry = {"command": str(exe), "args": args}
+    if env:
+        entry["env"] = env
+    return {"command": str(exe), "args": args, "env": env, "installed": installed, "name": MCP_NAME,
+            "line": subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv),
+            "json": json.dumps({"mcpServers": {MCP_NAME: entry}}, indent=2),
+            "clients": [{"name": n, "url": u} for n, u in CLIENTS]}
 
 
 def is_agent(request: Request) -> bool:
@@ -205,6 +248,7 @@ ROUTES: dict[tuple[str, str], Rule] = {
     ("GET", "/api/agent/level"): R(ANY, "read the agent level"),
     ("POST", "/api/agent/level"): R(NEVER, "change the agent level (only the user, in the page)"),
     ("GET", "/api/agent/state"): R(ANY, "read the open pages"),
+    ("GET", "/api/agent/connect"): R(NEVER, "a page's own request"),
     ("POST", "/api/agent/sessions/poll"): R(NEVER, "a page's own request"),
     ("POST", "/api/agent/sessions/result"): R(NEVER, "a page's own request"),
     ("GET", "/api/agent/activity"): R("look", "read the activity list"),

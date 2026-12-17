@@ -21,7 +21,7 @@
   var PAGE = { "index.html": "data", "map.html": "map", "predict.html": "predict", "own.html": "own", "al.html": "al" }[FILE] || "";
   var SID_KEY = "exr.agent.sid", PENDING_KEY = "exr.agent.pending", BACK_KEY = "exr.agent.back", SEEN_KEY = "exr.agent.seen";
   var A = { level: null, levels: [], hooks: null, queue: [], busy: false, edits: null, used: 0, open: false,
-    seq: 0, lastAt: null, entries: [], arrived: false, until: 0, delay: 1000 };
+    seq: 0, lastAt: null, entries: [], arrived: false, until: 0, delay: 1000, connect: null, copied: "" };
   var NOTES_MAX = 5;
 
   /* ---------------------------------------------------------------- requests on the agent's behalf */
@@ -109,7 +109,8 @@
     var fresh = Math.max(0, A.seq - seen());
     var recent = A.lastAt && Date.now() / 1000 - A.lastAt < 120;
     var h = '<button type="button" id="agent-btn" aria-haspopup="true" aria-expanded="' + (A.open ? "true" : "false") +
-      '" title="What an agent (Claude Desktop) may do in the workbench, and what it did">' +
+      '" title="What an agent (an MCP client such as Claude Desktop or CTXAgent) may do in the workbench, how to ' +
+      'connect one, and what it did">' +
       (recent ? '<span class="agentdot" title="an agent called in the last two minutes"></span>' : "") +
       "Agent: " + esc(A.level || "…") + (fresh && !A.open ? ' <span class="agentbadge">' + fresh + "</span>" : "") + "</button>";
     if (A.open) {
@@ -119,8 +120,9 @@
             (l.key === A.level ? " checked" : "") + "> <b>" + esc(l.key) + "</b> " + esc(l.text) + "</label>";
         }).join("") +
         '<p class="small muted">Only you set the level, here; it holds for every page. It is a rule for agents that ' +
-        "work through the workbench's MCP server (Claude Desktop). A program on this computer that calls the " +
-        "workbench directly acts as you; the level does not limit such programs.</p>" +
+        "work through the workbench's MCP server (Claude Desktop, CTXAgent or another MCP client). A program on " +
+        "this computer that calls the workbench directly acts as you; the level does not limit such programs.</p>" +
+        connectHtml() +
         '<h4>Activity <a href="#" id="agent-clear" class="small">clear</a></h4><div class="agentlist">' +
         (A.entries.length ? A.entries.map(function (e) {
           return '<div class="agententry ' + esc(String(e.outcome).replace(/[^a-z]/g, "")) + '"><span class="muted">' +
@@ -130,10 +132,11 @@
           "cleared).</p>") + "</div></div>";
     }
     box.innerHTML = h;
+    if (EXR.headPad) EXR.headPad();                   // the control can wrap the header to a second line
     document.getElementById("agent-btn").onclick = function () {
       A.open = !A.open;
       render();
-      if (A.open) loadActivity();
+      if (A.open) { loadActivity(); loadConnect(); }
     };
     Array.prototype.forEach.call(box.querySelectorAll('input[name="agent-level"]'), function (r) {
       r.onchange = function () {
@@ -141,11 +144,76 @@
           .catch(function (err) { alert(err.message); render(); });
       };
     });
+    var copy = document.getElementById("agent-copy"), copyJson = document.getElementById("agent-copy-json");
+    if (copy) copy.onclick = function () { copyText(A.connect.line, "Copied."); };
+    if (copyJson) copyJson.onclick = function (e) {
+      e.preventDefault();
+      copyText(A.connect.json, "Copied as JSON.");
+    };
     var clear = document.getElementById("agent-clear");
     if (clear) clear.onclick = function (e) {
       e.preventDefault();
       EXR.api("agent/activity/clear", {}).then(function () { A.entries = []; render(); });
     };
+  }
+  /* how an MCP client starts the workbench's MCP server (agent.mcp_command on the server): the command line, a
+     button that copies it, and the same as an entry of Claude Desktop's configuration file */
+  function connectHtml() {
+    var c = A.connect;
+    var h = "<h4>Connect an agent</h4>";
+    if (!c) return h + '<p class="small muted">Loading…</p>';
+    if (c.failed) return h + '<p class="small muted">The command could not be read (see the page "Working with the ' +
+      'agent" of the documentation).</p>';
+    h += '<p class="small muted">An MCP client (' + (c.clients || []).map(function (x) {
+      return '<a href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer">' + esc(x.name) + "</a>";
+    }).join(", ") + (c.clients && c.clients.length ? ", or another one" : "an agent") + ") starts the workbench's " +
+      "MCP server with this command. Give it to the client as the server's command, then restart or connect it " +
+      "there.</p>" +
+      '<div class="agentcmd mono" id="agent-cmd">' + esc(c.line) + "</div>" +
+      '<div class="agentcopy"><button type="button" id="agent-copy">Copy to clipboard</button> ' +
+      '<a href="#" id="agent-copy-json" class="small" title="the same server as an entry for the file ' +
+      'claude_desktop_config.json of Claude Desktop">copy as JSON for Claude Desktop</a> ' +
+      '<span class="small agentcopied" aria-live="polite">' + esc(A.copied) + "</span></div>";
+    var env = c.env || {}, keys = Object.keys(env);
+    if (keys.length) h += '<p class="small muted">This workbench runs from a source folder: the client must also set ' +
+      keys.map(function (k) { return esc(k) + ' = <span class="mono">' + esc(env[k]) + "</span>"; }).join(", ") +
+      " (the JSON holds it).</p>";
+    return h;
+  }
+  function loadConnect() {
+    if (A.connect && !A.connect.failed) return;
+    EXR.api("agent/connect").then(function (r) { A.connect = r; }, function () { A.connect = { failed: true }; })
+      .then(render);
+  }
+  function said(text) {
+    A.copied = text;
+    render();
+    setTimeout(function () { if (A.copied === text) { A.copied = ""; render(); } }, 4000);
+  }
+  function copyText(text, done) {
+    function byHand() {                                // no clipboard access: an old way, then the user's own copy
+      var t = document.createElement("textarea"), ok = false;
+      t.value = text;
+      t.setAttribute("readonly", "");
+      t.style.position = "fixed";
+      t.style.opacity = "0";
+      document.body.appendChild(t);
+      t.select();
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      document.body.removeChild(t);
+      if (ok) { said(done); return; }
+      said("Not copied: select the command and press Ctrl+C.");
+      var el = document.getElementById("agent-cmd");
+      if (el && window.getSelection) {
+        var r = document.createRange();
+        r.selectNodeContents(el);
+        window.getSelection().removeAllRanges();
+        window.getSelection().addRange(r);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { said(done); }, byHand);
+    } else byHand();
   }
   function loadActivity() {
     return EXR.api("agent/activity").then(function (r) {

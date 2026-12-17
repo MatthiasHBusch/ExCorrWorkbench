@@ -1,5 +1,7 @@
 /* The prediction page: a scrolling page (not the full-height layout of the data view and the map). */
-body.scroll { display: flex; flex-direction: column; min-height: 100vh; }
+/* height auto (app.css sets 100 %): the body is as tall as its content, so the top bar, which sticks inside the
+   body, stays in view down to the end of the page */
+body.scroll { display: flex; flex-direction: column; height: auto; min-height: 100vh; }
 body.scroll main { flex: 1; }
 .page.wide { max-width: 1280px; }
 .lead { color: var(--muted); max-width: 980px; }
