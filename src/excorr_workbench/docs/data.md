@@ -34,7 +34,7 @@ the release.
 
 No value filter is applied anywhere by default: every page, every agent tool and every model takes all modulators,
 inhibitors and accelerators alike (1,372 values of the default filter are negative, 485 of them below -100 %). The
-cap at 99.99 % is the only treatment of the values, a technical one. The range filter IP / IE of the data view is
+cap at 99.99 % is the only treatment of the values, a technical one. The range filter of the data view (in IP) is
 there for a question that needs it; it starts empty.
 
 ## Where the rows come from: five blocks (`source_block`)

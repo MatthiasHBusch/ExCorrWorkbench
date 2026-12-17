@@ -223,11 +223,23 @@ EXR.fmtEff = function (v, s) {
   if (v == null || isNaN(v)) return "";
   return (s || "IP") === "IP" ? (+v).toFixed(2) : String(Math.round(v * 10) / 10) + " %";
 };
-/* the IE of an IP as text with four significant figures ("99.99 %", "68.38 %", "−900 %"): for limits and ticks,
-   where one decimal would turn 99.99 % into 100 % */
+/* the IE of an IP as text with four significant figures ("99.99 %", "68.38 %", "−900 %"), more where four would
+   print an IE below 100 % as 100 % (IP above 4: "99.999 %"): for limits, ticks and every IE beside an IP, where one
+   decimal would turn 99.99 % into 100 % */
 EXR.ieText = function (ip) {
   var ie = EXR.ieOf(ip);
   if (ie == null || !isFinite(ie)) return "";
-  return String(+ie.toPrecision(4)).replace("-", "−") + " %";
+  var p = 4, t = +ie.toPrecision(p);
+  while (ie < 100 && t >= 100 && p < 15) { p++; t = +ie.toPrecision(p); }
+  return String(t).replace("-", "−") + " %";
+};
+/* the IE of an IP rounded to d decimals ("72.4 %"; d = 0: "72 %"), for an IE in brackets beside its IP; more
+   decimals only where the rounding would print an IE below 100 % as 100 % (IP 3.3: "99.95 %", not "100 %") */
+EXR.ieShort = function (ip, d) {
+  var ie = EXR.ieOf(ip);
+  if (ie == null || !isFinite(ie)) return "";
+  var n = d || 0, t = +ie.toFixed(n);
+  while (ie < 100 && t >= 100 && n < 12) { n++; t = +ie.toFixed(n); }
+  return String(t + 0) + " %";                         // + 0: no "-0"
 };
 EXR.renderNav();

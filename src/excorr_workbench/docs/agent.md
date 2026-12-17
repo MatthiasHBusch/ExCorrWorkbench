@@ -81,14 +81,16 @@ What you see of it:
 - **Who changed your data**, written with the change itself: an import the agent added shows **agent** in the list of
   Your data; results the agent entered, corrected or marked show **agent** on the page Active learning (the badge's
   tooltip lists the corrections with the values before and after); each campaign has a **History** of its changes,
-  yours and the agent's. When you add results the agent entered to your data, the import says how many of its values
-  were entered by an agent, and so does each such sample (its messages).
+  yours and the agent's. When you add results the agent entered or corrected to your data, the import says how many
+  of its values were entered or corrected by an agent, and so does each such sample (its messages).
 
 Files: the agent may give the rows of a table itself, or name a file with a table ending of the import (.csv, .tsv,
 .txt, .xlsx, .xlsm, .parquet), at level edit. A named file is read only when you allow it: either you chose that very
-file in a file dialog of the workbench since it started, or the page asks you ("The agent wants to read this file
-once", with the full path) and you click **Allow once**. Only your own click answers; without an open page, or
-without an answer within a minute, the file is not read. Only full local paths are accepted (no network shares or
+file to open in a file dialog of the workbench since it started (a file you chose to save an export to does not
+count), or the page asks you ("The agent wants to read this file once", with the full path) and you click **Allow
+once**. Only your own click answers; without an open page, without an answer within a minute (the question goes a
+little earlier, and says so if you click after the time), or when the level is below edit by the time you answer,
+the file is not read. Only full local paths are accepted (no network shares or
 device paths). The pages themselves read only files you chose in their file dialog.
 
 **What the level is, and what it is not.** It is a rule for agents that work through the workbench's MCP server: the

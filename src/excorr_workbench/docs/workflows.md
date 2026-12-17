@@ -70,8 +70,9 @@ predicted value first) or a balance of the two, and propose a batch; enter the m
 they are used for the next batch. Each pick is treated as if it had been measured at its predicted value (a
 placeholder, never stored as data), which lowers the uncertainty of its neighbours and so spreads exploration; for
 exploitation, a candidate too similar to a pick of the batch (Tanimoto above a limit, 0.7 by default) is skipped, and
-in every strategy a candidate with the same parent structure as a pick or an open proposal (a salt form or a
-stereoisomer) is skipped, so a batch can come out shorter than asked; the message says how many each rule skipped.
+in every strategy a candidate with the same parent structure as a result of the campaign, a pick or an open proposal
+(a salt form, the acid of a salt or a stereoisomer) is skipped, so a batch can come out shorter than asked; the
+message says how many each rule skipped.
 Measured values are accepted from IE -10,000 % to 100 %. The section Evaluation compares each measured proposal with
 the prediction stored when it was proposed, which comes from the model fitted on measured data only (no
 placeholder), per batch and over all batches, as a table and as plots; the errors are set beside the SD expected for

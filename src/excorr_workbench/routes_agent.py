@@ -244,25 +244,30 @@ def path_problem(text) -> tuple[str, str]:
 
 
 def _allowed(path: str, request: Request) -> str:
-    """Why the user allows the agent to read this file, or HTTPException 403: the user chose the very file in a file
-    dialog of this session, or the user clicked "Allow once" in the question the page shows now (`ask` over the page
-    sessions; no page open or no answer within agent.ASK_WAIT: refused)."""
+    """Why the user allows the agent to read this file, or HTTPException 403: the user chose the very file in an open
+    dialog of this session (files.was_opened: a save target does not count), or the user clicked "Allow once" in the
+    question the page shows now (`ask` over the page sessions; no page open, no answer within agent.ASK_WAIT, or the
+    level below edit when the answer comes: refused)."""
     from . import files
-    if files.was_chosen(path):
-        return "chosen by the user in a file dialog of this session"
+    if files.was_opened(path):
+        return "chosen by the user in an open dialog of this session"
     h = hub(request)
-    cmd = {"kind": "ask", "needs": "edit", "path": path, "expires": agent.ASK_WAIT,
+    cmd = {"kind": "ask", "needs": "edit", "path": path, "deadline": agent.ask_deadline(agent.ASK_WAIT),
            "say": f"asked to read the file {path}"}
     rec, err = h.sessions.send(None, cmd)
     why = None
     if rec is None:
         why = "no page of the workbench is open to ask the user"
     else:
-        res = h.sessions.wait(rec["cid"], agent.ASK_WAIT)
+        res = h.sessions.wait(rec["cid"], agent.ASK_WAIT, give_up=True)
+        now = agent.level()
         if res is None:
             why = f"the user did not answer within {agent.ASK_WAIT:g} s"
         elif not (res.get("done") and res.get("allowed")):
             why = "the user refused it" if res.get("done") else (res.get("message") or "the page refused it")
+        elif agent.rank(now) < agent.rank(cmd["needs"]):      # the level was lowered while the question was open
+            why = (f"the agent level is now \"{now}\" (the user changed it while the question was open); reading a "
+                   f"file needs \"{cmd['needs']}\"")
     if why:
         raise HTTPException(403, {"refused": True, "what": f"read the file {path}", "needs": "the user's permission",
                                   "level": agent.level(),

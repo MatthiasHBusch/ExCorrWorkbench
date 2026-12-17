@@ -215,8 +215,12 @@
     box("agentnote", "The agent:", text);
     return gone;
   }
-  /* the agent asks to read a file: only the user's own click on this page's button answers (event.isTrusted) */
+  /* the agent asks to read a file: only the user's own click on this page's button answers (event.isTrusted). The
+     question is shown until c.until (set when the poll brought it: the server sends the seconds left of its own wait,
+     less a margin), so a page that took it late shows it for a shorter time, never longer than the server waits. */
   function showAsk(c) {
+    var left = (c.until || Date.now() + 60000) - Date.now() - 1000;
+    if (left <= 0) return;                             // too late to ask: the server refuses without an answer
     var d = document.createElement("div"), done = false;
     d.className = "agentask";
     var head = document.createElement("b");
@@ -226,12 +230,27 @@
     path.textContent = String(c.path || "");
     d.appendChild(head);
     d.appendChild(path);
+    function expired() {
+      box("agentline", "The question has expired:", "the agent's request to read " + String(c.path || "the file") +
+        " was refused without your answer; the file was not read.");
+    }
     function finish(allowed, message) {
       if (done) return;
       done = true;
       if (d.parentNode) d.parentNode.removeChild(d);
       tidy();
-      answer(c, true, message, allowed ? ["allowed once"] : [], allowed ? [] : ["refused"], { allowed: allowed });
+      if (Date.now() >= c.until) { expired(); return; }
+      var lowered = allowed && rank(A.level) < rank(c.needs);
+      if (lowered) {                                   // the level was lowered while the question was open
+        allowed = false;
+        box("agentline", "Not allowed:", "the agent level is now \"" + A.level + "\"; reading a file needs \"" +
+          c.needs + "\". The file was not read.");
+      }
+      answer(c, !lowered, lowered ? "Refused by the page: it shows the agent level \"" + A.level + "\"; reading a " +
+        "file needs \"" + c.needs + "\"." : message, allowed ? ["allowed once"] : [],
+        allowed ? [] : [lowered ? "the level" : "refused"], { allowed: allowed }).then(function (r) {
+        if (r && r.taken === false && !lowered) expired();    // the server stopped waiting before the click came
+      });
     }
     [["Allow once", true], ["Refuse", false]].forEach(function (b) {
       var btn = document.createElement("button");
@@ -250,7 +269,7 @@
       done = true;
       if (d.parentNode) d.parentNode.removeChild(d);
       tidy();
-    }, Math.max(1, (c.expires || 60) - 1) * 1000);
+    }, left);
   }
   function showChange(say, undo) {
     var old = document.querySelectorAll("#agent-area .agentline");
@@ -280,7 +299,10 @@
         try { A.hooks.refresh(); } catch (e) { /* the page loads again when the user acts */ }
       }
       A.edits = r.edits;
-      (r.commands || []).forEach(function (c) { A.queue.push(c); });
+      (r.commands || []).forEach(function (c) {
+        if (c.expires != null) c.until = Date.now() + Number(c.expires) * 1000;   // seconds left, from the server
+        A.queue.push(c);
+      });
       flush();
       A.delay = 1000;
     }).catch(function () {                             // the server may be stopped: ask less often, up to 30 s

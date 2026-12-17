@@ -80,10 +80,18 @@ STATE_MAX = 20_000                  # characters of a page's published state
 WORDS_MAX = 1_000                   # characters of what a page says it shows (words) and of its title: 200
 COMMAND_WAIT = 8.0                  # seconds the agent waits for the page's answer to a command
 ASK_WAIT = 60.0                     # seconds the page asks the user whether the agent may read a file
+ASK_MARGIN = 2.0                    # seconds the page's question ends before the server gives up waiting (at most
+                                    # a quarter of ASK_WAIT)
 PAGES = {"data": "index.html", "map": "map.html", "predict": "predict.html", "own": "own.html", "al": "al.html"}
 PAGE_NAMES = {"data": "Data", "map": "Map", "predict": "Predict", "own": "Your data", "al": "Active learning"}
 ASK_USER = ("Only the user can change the level, in the header of any page of the workbench (the control "
             "\"Agent: …\"). Ask the user whether this step is wanted.")
+
+
+def ask_deadline(wait: float) -> float:
+    """time.monotonic() by which the page must stop offering a question the server waits `wait` seconds for: the
+    end of the wait less ASK_MARGIN (at most a quarter of the wait)."""
+    return time.monotonic() + wait - min(ASK_MARGIN, wait / 4)
 
 
 def rank(level: str) -> int:
@@ -315,7 +323,19 @@ class Sessions:
                      polled=time.monotonic(), seen=now)
             s["used"] = max(s["used"], used)
             cmds, s["queue"] = s["queue"], []
-        return sid, cmds
+        return sid, [c for c in map(self._timed, cmds) if c is not None]
+
+    @staticmethod
+    def _timed(cmd: dict) -> dict | None:
+        """A command with a deadline (time.monotonic() by which the page must stop offering it: ask_deadline) goes
+        out with `expires`, the seconds left from now, so that a page that takes it late (a hidden tab polls every
+        5 s) shows it for a shorter time, never a longer one; None when no time is left."""
+        if "deadline" not in cmd:
+            return cmd
+        left = cmd["deadline"] - time.monotonic()
+        if left <= 0:
+            return None
+        return {**{k: v for k, v in cmd.items() if k != "deadline"}, "expires": round(left, 1)}
 
     def pages(self) -> list[dict]:
         with self._lock:
@@ -382,15 +402,17 @@ class Sessions:
                     s["page"] = result["page"]
             return self._answer(cid, result)
 
-    def wait(self, cid: str, timeout: float) -> dict | None:
+    def wait(self, cid: str, timeout: float, give_up: bool = False) -> dict | None:
+        """The page's answer, or None after timeout. give_up: without an answer the command is dropped, so that a
+        later answer is not taken (result() returns False, and the page can say that the question expired)."""
         rec = self._pending.get(cid)
         if rec is None:
             return None
         rec["event"].wait(timeout)
         with self._lock:
-            if rec["result"] is not None:
+            if rec["result"] is not None or give_up:
                 self._pending.pop(cid, None)
-        return rec["result"]
+            return rec["result"]
 
 
 class Hub:

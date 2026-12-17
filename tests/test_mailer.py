@@ -307,3 +307,28 @@ def test_a_child_that_does_not_read_is_stopped(monkeypatch, att):
     r = mailer.open_mail(TO, NAME, SUBJECT, BODY, att)
     assert time.monotonic() - t0 < 3 and procs[0].killed and not procs[0].go.is_set()
     assert r["method"] == "mailto" and "did not take the mail in time" in r["fault"]
+
+
+_REAL_SPAWN = mailer._spawn          # kept before the guard replaces it; used only with a plain sleeper below
+
+
+def test_a_real_child_that_does_not_read_is_killed_in_time(monkeypatch):
+    """A real child that never reads its stdin (a plain Python sleeper, no mail program) and a line far above the
+    pipe's buffer: the blocked write is released by the kill, the step ends within MAPI_WRITE plus a small margin,
+    the child is dead and the message says it did not take the mail in time."""
+    import subprocess
+    import time
+    monkeypatch.setattr(mailer, "MAPI_WRITE", 1.0)
+    proc = _REAL_SPAWN([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    try:
+        line = json.dumps({"body": "x" * 200_000}) + "\n"
+        t0 = time.monotonic()
+        with pytest.raises(mailer.MailError) as e:
+            mailer._send_line(proc, line)
+        took = time.monotonic() - t0
+        assert took < mailer.MAPI_WRITE + mailer.STOP_WAIT + 1.5, took
+        assert proc.wait(timeout=5) is not None                      # dead (killed, not ended by itself)
+        assert "did not take the mail in time" in str(e.value)
+    finally:
+        if proc.poll() is None:
+            proc.kill()

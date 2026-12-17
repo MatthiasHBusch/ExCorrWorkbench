@@ -45,6 +45,7 @@ import urllib.parse
 MAPI_START = 15.0            # seconds for the child to find the provider (loading a mail program's MAPI DLL)
 MAPI_SETTLE = 3.0            # seconds after "go" in which an immediate failure would be reported
 MAPI_WRITE = 5.0             # seconds to hand a line to the child's stdin
+STOP_WAIT = 1.0              # seconds a stopped child's pending write may take to fail before stdin is left open
 XDG_WAIT = 15.0
 MAILTO_MAX = 1800            # characters of a mailto: link at most (some mail programs cut longer ones)
 MAPI_LOGON_UI, MAPI_DIALOG, MAPI_TO = 0x1, 0x8, 1
@@ -198,13 +199,23 @@ def _lines(proc):
     return q
 
 
-def _stop(proc) -> None:
-    """Close the child's stdin (it then ends without calling) and kill it."""
-    for f in (lambda: proc.stdin.close(), proc.kill):
-        try:
-            f()
-        except (OSError, ValueError, AttributeError):
-            pass
+def _stop(proc, writer: threading.Thread | None = None) -> None:
+    """Kill the child, then close its stdin. Kill comes first: a write blocked on a full pipe holds the lock of the
+    stdin buffer, and close() would wait for that lock until the child reads or ends; the kill makes the pending
+    write fail and frees the lock. writer: the thread of such a write; stdin is closed only once it has ended (at
+    most STOP_WAIT seconds), else it is left to be collected."""
+    try:
+        proc.kill()
+    except (OSError, ValueError, AttributeError):
+        pass
+    if writer is not None:
+        writer.join(STOP_WAIT)
+        if writer.is_alive():
+            return
+    try:
+        proc.stdin.close()
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def _send_line(proc, text: str) -> None:
@@ -222,9 +233,10 @@ def _send_line(proc, text: str) -> None:
     t = threading.Thread(target=write, name="excorr-mapi-write", daemon=True)
     t.start()
     t.join(MAPI_WRITE)
-    if t.is_alive() or err:
-        _stop(proc)
-        why = "in time" if t.is_alive() else f"({type(err[0]).__name__})"
+    late = t.is_alive()
+    if late or err:
+        _stop(proc, t)
+        why = "in time" if late else f"({type(err[0]).__name__})"
         raise MailError(f"the MAPI helper of the workbench did not take the mail {why}", ours=True)
 
 

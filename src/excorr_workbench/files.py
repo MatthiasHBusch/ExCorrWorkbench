@@ -23,6 +23,7 @@ TYPES = {                      # file types per purpose: [label, pattern]; the l
 }
 _LOCK = threading.Lock()
 _CHOSEN: set = set()             # normalised paths the dialogs returned in this session
+_OPENED: set = set()             # of those, the paths an OPEN dialog returned (not a save target, not a folder)
 
 
 def _norm(path) -> str:
@@ -32,6 +33,12 @@ def _norm(path) -> str:
 def was_chosen(path) -> bool:
     """Did a dialog of this session return this path?"""
     return bool(path) and _norm(path) in _CHOSEN
+
+
+def was_opened(path) -> bool:
+    """Did an open dialog of this session return this path? (What lets an agent read a file without asking: a save
+    target the user chose, e.g. of an export, does not count.)"""
+    return bool(path) and _norm(path) in _OPENED
 
 # the child process: shows one dialog in front of every window and prints {"path": ...} ("" = cancelled)
 _SCRIPT = r"""
@@ -98,4 +105,6 @@ def ask(kind: str = "open", purpose: str = "data", title: str | None = None, ini
         _LOCK.release()
     if path:
         _CHOSEN.add(_norm(path))
+        if kind == "open":
+            _OPENED.add(_norm(path))
     return path or None

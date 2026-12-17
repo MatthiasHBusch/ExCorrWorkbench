@@ -497,10 +497,11 @@
   /* ---------------------------------------------------------------- proposals: settings and the ranking job */
   function strategyText(s, k, goal, sim) {
     var better = goal === "inhibitor" ? "highest" : "lowest";
-    var same = " In every strategy a candidate is skipped when it has the same parent structure as a pick of this " +
-      "batch or of an open proposal (the first InChIKey block of the largest fragment: salt forms and stereoisomers " +
-      "count as one). A batch can come out shorter than asked when these rules leave too few candidates; the " +
-      "message of the ranking says how many each rule skipped.";
+    var same = " In every strategy a candidate is skipped when it has the same parent structure as a result of this " +
+      "campaign, a pick of this batch or an open proposal (the first InChIKey block of the largest fragment: salt " +
+      "forms, acids and stereoisomers of one parent structure count as one). A batch can come out " +
+      "shorter than asked when these rules leave too few candidates; the message of the ranking says how many each " +
+      "rule skipped.";
     if (s === "exploration") return "Exploration: the candidates with the largest uncertainty come first, whatever " +
       "their predicted value; each pick lowers the uncertainty of its neighbours (placeholder), so the batch spreads " +
       "out." + same;
@@ -658,6 +659,7 @@
   /* what the diversity rules skipped in a round, and picks dropped at the save (campaigns.rank: skipped, dropped) */
   function roundNote(rd) {
     var sk = rd.skipped || {}, parts = [];
+    if (sk.result) parts.push(plural(sk.result, "candidate") + " with the same parent structure as a result");
     if (sk.open_proposal) parts.push(plural(sk.open_proposal, "candidate") + " with the same parent structure as an open proposal");
     if (sk.same_structure) parts.push(plural(sk.same_structure, "candidate") + " with the same parent structure as a pick of this batch");
     if (sk.similar) parts.push(plural(sk.similar, "candidate") + " more similar than " + num(rd.similarity, 2) + " (Tanimoto) to a pick");

@@ -30,9 +30,9 @@ campaign.json (FORMAT 1)
      "pool": {"source": "table" | "excorr" | "subset" | null, "filters", "file", "sheet", "built_at", "size",
               "left_out": [{"row", "smiles", "reason"}], "left_out_count", "measured_from"},
      "rounds": [{"round", "created_at", "strategy", "k", "model", "batch_size", "goal", "training", "placeholders_open",
-                 "placeholder_method", "pool_ranked", "eligible", "seconds", "skipped": {"open_proposal",
-                 "same_structure", "similar"}, "similarity", "dropped": [{"key", "smiles", "name", "reason"}],
-                 "proposed"}],
+                 "placeholder_method", "pool_ranked", "eligible", "seconds", "skipped": {"result",
+                 "open_proposal", "same_structure", "similar"}, "similarity",
+                 "dropped": [{"key", "smiles", "name", "reason"}], "proposed"}],
      "proposals": [{"id", "round", "rank", "key", "smiles", "name", "cas", "skeleton", "predicted_IP", "predicted_sd",
                     "predicted_sd_new", "predicted_lo", "predicted_hi", "prediction_from", "rank_IP", "rank_sd", "score",
                     "strategy", "state": "open" | "measured" | "not_measured", "placeholder": bool, "result"}],
@@ -1356,6 +1356,25 @@ def transfer_check(cid: str, data: Data) -> dict:
     return clean({**res, "results": [r["id"] for r in rs]})
 
 
+def _agent_hand(r: dict) -> tuple[bool, bool]:
+    """(entered, corrected): whether an agent entered the result's value, and whether an agent corrected it (the last
+    change or any change in its history)."""
+    entered = r.get("by") == "agent"
+    corrected = r.get("changed_by") == "agent" or any(isinstance(h, dict) and h.get("by") == "agent"
+                                                      for h in (r.get("history") or []))
+    return entered, corrected
+
+
+def _agent_note(r: dict) -> str:
+    """The note a transferred value carries when an agent entered or corrected it ("" when neither)."""
+    entered, corrected = _agent_hand(r)
+    if entered and corrected:
+        return "value entered and corrected by an agent"
+    if entered:
+        return "value entered by an agent"
+    return "value corrected by an agent" if corrected else ""
+
+
 def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True, by: str | None = None) -> dict:
     """Copy the measured results (never placeholders, never open proposals) into the own-samples store as one import
     (label = campaign name, origin "campaign:<id>") through own.add with its duplicate check. The results added, and
@@ -1370,8 +1389,9 @@ def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True, by: s
     prep = own.Prepared(table, mapping, data.ds.df)
     with own._LOCK:
         dups = own._duplicates(prep, data.ds.df, own.samples())
-        # a value an agent entered keeps saying so in the store (the sample's messages, the import's record)
-        notes = {i + 1: "value entered by an agent" for i, r in enumerate(rs) if r.get("by") == "agent"}
+        # a value an agent entered or corrected keeps saying so in the store (the sample's messages, the import's
+        # record)
+        notes = {i + 1: n for i, r in enumerate(rs) if (n := _agent_note(r))}
         res = own.add(table, mapping, data.ds.df, skip_duplicates=skip_duplicates, label=c["name"],
                       origin=f"campaign:{cid}", release_key=getattr(data.ds, "sha256", None), by=by,
                       row_notes=notes)
@@ -1406,8 +1426,15 @@ def transfer(cid: str, data: Data, ids=None, skip_duplicates: bool = True, by: s
 
 
 EXPORT_COLS = ["campaign", "result", "round", "proposal", "smiles", "name", "cas", "IE", "IP", "entered_as",
-               "measured_at", "strategy", "score_at_proposal", "predicted_IP_at_proposal", "predicted_sd_at_proposal",
-               "in_your_data"] + [f"target_{k}" for k in TARGET_FIELDS]
+               "entered_by", "changed_by", "measured_at", "strategy", "score_at_proposal", "predicted_IP_at_proposal",
+               "predicted_sd_at_proposal", "in_your_data"] + [f"target_{k}" for k in TARGET_FIELDS]
+
+
+def _by_cols(r: dict) -> dict:
+    """Who entered a result's value and who changed it last, for the exports: "agent", else "" (the user; never
+    changed)."""
+    return {"entered_by": "agent" if r.get("by") == "agent" else "",
+            "changed_by": "agent" if r.get("changed_by") == "agent" else ""}
 
 
 def export(cid: str, path, ids=None) -> pathlib.Path:
@@ -1427,7 +1454,8 @@ def export(cid: str, path, ids=None) -> pathlib.Path:
     for r in rs:
         row = {"campaign": c["name"], "result": r["id"], "round": r.get("round"), "proposal": r.get("proposal"),
                "smiles": r["smiles"], "name": r.get("name"), "cas": r.get("cas"), "IE": r["IE"], "IP": r["IP"],
-               "entered_as": r.get("entered_as"), "measured_at": r.get("measured_at"), "strategy": r.get("strategy"),
+               "entered_as": r.get("entered_as"), **_by_cols(r), "measured_at": r.get("measured_at"),
+               "strategy": r.get("strategy"),
                "score_at_proposal": r.get("score"), "predicted_IP_at_proposal": r.get("predicted_IP"),
                "predicted_sd_at_proposal": r.get("predicted_sd"),
                "in_your_data": (r.get("transferred") or {}).get("own_id") or ""}
@@ -1796,7 +1824,8 @@ def expected_seconds(c: dict, n_pool: int | None = None) -> int:
 
 def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
     """Rank the pool and propose a batch (a new round): see the module docstring. Stores the round, its proposals and
-    the ranking of the pool when done; nothing is stored when it fails or is cancelled."""
+    the ranking of the pool when done; nothing is stored when it fails or is cancelled. When the pool table cannot be
+    written after the round was stored, the round stays and the message says so."""
     t0 = time.perf_counter()
     prog = progress or (lambda f, t: None)
     c = _read(cid)
@@ -1819,15 +1848,20 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
     prog(0.15, f"fitting or reading the ranking model ({MODEL_LABELS.get(s['model'], s['model'])})")
     mean, sd = ranker.start(q)
     mean0, sd0 = np.array(mean, float), np.array(sd, float)           # the rankers update their arrays in place
+    blocks = np.array([same_structure(sk, k) for sk, k in zip(pool["skeleton"], pool["key"])], dtype=object)
+    by_key = dict(zip(pool["key"].astype(str), blocks))
+    # a structure with a result is not proposed again, nor is another form of its parent structure (a salt, its
+    # acid, a stereoisomer: the batch rule's same_structure); proposals marked not measured: the exact structure
     taken = {r["key"] for r in c["results"]} | {p["key"] for p in c["proposals"] if p["state"] in ("open", "not_measured")}
     ok = q["smiles_ok"].to_numpy(bool) & ~pool["key"].isin(taken).to_numpy()
+    measured_blocks = {_structure_of(r, by_key) for r in c["results"]}
+    hit = np.isin(blocks, list(measured_blocks)) if measured_blocks else np.zeros(len(pool), bool)
+    skipped: dict = {"result": int((ok & hit).sum())}
+    ok &= ~hit
     if s["skip_measured"]:
         ok &= pool["measured_IP"].isna().to_numpy()
     sc0 = score(mean0, sd0, s["strategy"], s["k"], c["goal"])
-    blocks = np.array([same_structure(sk, k) for sk, k in zip(pool["skeleton"], pool["key"])], dtype=object)
-    by_key = dict(zip(pool["key"].astype(str), blocks))
     blocked = {_structure_of(p, by_key) for p in c["proposals"] if p.get("state") == "open"}
-    skipped: dict = {}
     fps = None
     sim = float(s.get("similarity", 1.0))
     if s["strategy"] == "exploitation" and sim < 1.0:
@@ -1864,14 +1898,15 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
         if _fingerprint(c2) != fp0:
             raise CampaignError("The campaign changed while it was ranked (goal, target conditions, pool or settings): "
                                 "this batch was discarded. Propose a batch again.")
-        # results entered and proposals made while the job ran: a pick of such a structure is dropped
-        have = {x["key"] for x in c2["results"]}
+        # results entered and proposals made while the job ran: a pick of such a parent structure is dropped
+        have = {_structure_of(x, by_key) for x in c2["results"]}
         open_now = {_structure_of(p, by_key) for p in c2["proposals"] if p.get("state") == "open"}
         r = len(c2["rounds"]) + 1
         props, dropped = [], []
         for j, pk in enumerate(picks):
             row = pool.iloc[pk["index"]]
-            why = ("a result was entered for it while the batch was built" if row["key"] in have else
+            why = ("a result was entered for it (the same parent structure) while the batch was built"
+                   if blocks[pk["index"]] in have else
                    "it was proposed (the same structure) while the batch was built"
                    if blocks[pk["index"]] in open_now else "")
             if why:
@@ -1905,8 +1940,15 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
         pool2["predicted_IP"], pool2["predicted_sd"], pool2["score"] = mean0, sd0, sc0
         pool2["rank"] = pd.array([None if not np.isfinite(x) else int(x) for x in rnk], dtype="Int64")
         c_now = _update(cid, fn)
+        # the round and its proposals are stored now (campaign.json); the pool's ranking columns are only the order
+        # of the pool table, so a failure here does not undo the round: the table keeps the earlier ranking
         pool2["ranked_round"] = out["round"]
-        _write_pool(cid, pool2)
+        try:
+            _write_pool(cid, pool2)
+            pool_note = ""
+        except (CampaignError, OSError):
+            pool_note = (" The round is stored; the ranking columns of the pool table could not be updated (the "
+                         "file is open in another program?) and still show the earlier ranking.")
     n, asked = len(out["proposals"]), s["batch_size"]
     msg = f"Round {out['round']}: {n} proposal{'s' if n != 1 else ''}"
     if n < asked:
@@ -1922,6 +1964,7 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
         d_ = len(out["dropped"])
         msg += (f" {d_} pick{'s were' if d_ != 1 else ' was'} dropped because a result was entered for it or it was "
                 "proposed while the batch was built.")
+    msg += pool_note
     return {"round": out["round"], "proposals": out["proposals"], "seconds": secs, "campaign": view(c_now),
             "measured_prediction_s": round(measured_s, 3), "dropped": out["dropped"], "skipped": dict(skipped),
             "message": msg}
@@ -1930,6 +1973,10 @@ def rank(cid: str, data: Data, progress=None, by: str | None = None) -> dict:
 def skip_text(st: dict, sim: float = 1.0) -> str:
     """How many candidates each rule of a batch skipped, in words."""
     parts = []
+    if st.get("result"):
+        n = st["result"]
+        parts.append(f"{n} candidate{'s' if n != 1 else ''} with the same parent structure as a result (salt forms and "
+                     "stereoisomers)")
     if st.get("open_proposal"):
         n = st["open_proposal"]
         parts.append(f"{n} candidate{'s' if n != 1 else ''} with the same parent structure as an open proposal")
@@ -2093,7 +2140,8 @@ def evaluation(c: dict) -> dict:
                "predicted_sd": _f(p.get("predicted_sd")), "predicted_sd_new": sd_new, "predicted_lo": lo,
                "predicted_hi": hi, "prediction_from": basis, "rank_IP": _f(p.get("rank_IP")),
                "rank_sd": _f(p.get("rank_sd")), "IE": float(r["IE"]), "IP": float(r["IP"]),
-               "difference": float(r["IP"]) - float(p["predicted_IP"]), "measured_after_round": after}
+               "difference": float(r["IP"]) - float(p["predicted_IP"]), "measured_after_round": after,
+               **_by_cols(r)}
         samples.append(row)
         rd["rows"].append(row)
     samples.sort(key=lambda x: (x["round"], x["rank"] or 0))
@@ -2176,7 +2224,7 @@ def evaluation_sentences(ev: dict) -> list[str]:
 # the placeholders (not a prediction to compare with)
 EVAL_COLS = ["round", "rank", "proposal", "result", "name", "smiles", "strategy", "model", "predicted_IP",
              "predicted_sd", "predicted_sd_new", "predicted_lo", "predicted_hi", "prediction_from", "IE", "IP",
-             "difference", "measured_after_round", "rank_IP", "rank_sd"]
+             "difference", "measured_after_round", "rank_IP", "rank_sd", "entered_by", "changed_by"]
 EVAL_ROUND_COLS = ["round", "strategy", "model", "proposed", "measured", "open", "not_measured", "mean_predicted",
                    "mean_measured", "bias", "mae", "rmse", "in_interval", "with_interval", "spearman", "mean_sd",
                    "with_sd_new", "mae_sd_new", "mean_sd_new", "with_placeholders", "difference", "best_IP",

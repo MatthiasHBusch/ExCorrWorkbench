@@ -477,7 +477,7 @@
 
   function valueText(prop, v) {
     if (v == null) return "no value";
-    if (prop.kind === "ip") return EXR.fmtEff(v, "IP") + " (IE " + EXR.fmtEff(EXR.ieOf(v), "IE") + ")";
+    if (prop.kind === "ip") return EXR.fmtEff(v, "IP") + " (IE " + EXR.ieShort(v, 1) + ")";
     if (prop.kind === "ie" || prop.kind === "share") return fmt(Math.round(v * 10) / 10) + " %";
     return String(v);
   }
@@ -781,7 +781,7 @@
     var s = d.summary, pct = function (v) { return v == null ? "—" : fmt(Math.round(v * 10) / 10) + " %"; };
     var eff = function (k) {            // IP, and the same value as IE in brackets (as the hover of the point does)
       var v = s["IP_" + k];
-      return v == null ? "—" : EXR.fmtEff(v, "IP") + " (IE " + EXR.fmtEff(EXR.ieOf(v), "IE") + ")";
+      return v == null ? "—" : EXR.fmtEff(v, "IP") + " (IE " + EXR.ieShort(v, 1) + ")";
     };
     var list = [
       ["values", d.n_rows + (d.n_rows_all !== d.n_rows ? " of " + d.n_rows_all +

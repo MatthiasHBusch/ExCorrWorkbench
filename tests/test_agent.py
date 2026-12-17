@@ -46,6 +46,7 @@ def folders(config_dir, monkeypatch):
     Stub.MEAN, Stub.SD, Stub.NEIGH, Stub.seen = {NEW1: 1.0, NEW2: 0.5}, {}, {}, []
     yield config_dir
     files._CHOSEN.clear()
+    files._OPENED.clear()
     campaigns._QCACHE.clear()
     for j in list(campaigns._JOBS.values()):
         j.cancel.set()
@@ -399,24 +400,28 @@ def test_the_rule_for_files(c, app, tmp_path, monkeypatch, page):
     assert str(f) in entry["text"] and "allowed once by the user" in entry["text"] and entry["outcome"] == "done"
     p.allow = False
     assert refused(c.post("/api/agent/own/read", json=body, headers=AG))
-    # a file the user chose in a dialog of this session needs no question
+    # a file the user chose as a save target (an export) still needs the question; one chosen in an open dialog of
+    # this session needs none
     files._CHOSEN.add(files._norm(str(f)))
-    assert c.post("/api/agent/own/read", json=body, headers=AG).status_code == 200 and len(p.asked) == 4
+    assert refused(c.post("/api/agent/own/read", json=body, headers=AG)) and len(p.asked) == 5
+    files._OPENED.add(files._norm(str(f)))
+    assert c.post("/api/agent/own/read", json=body, headers=AG).status_code == 200 and len(p.asked) == 5
     files._CHOSEN.clear()
+    files._OPENED.clear()
     assert c.post("/api/own/read", json=body, headers=H).status_code == 403     # the page's route still asks for one
     assert refused(c.post("/api/own/read", json=body, headers=AG))
     # refused from the text alone: no question, no read
     for bad in (r"\\evil\share\x.csv", str(tmp_path / "notes.json")):
         r = c.post("/api/agent/own/read", json={"path": bad}, headers=AG)
         assert r.status_code == 400 and "is not read" in r.json()["detail"]
-    assert len(p.asked) == 4 and len(read) == 2
+    assert len(p.asked) == 5 and len(read) == 2
     # the campaign is checked before anything else
     assert c.post(f"/api/agent/campaigns/{CID}/table", json=body, headers=AG).status_code == 404
-    assert len(p.asked) == 4
+    assert len(p.asked) == 5
     # rows inline need no question, within the import's limits; the routes are for the agent only
     ok = c.post("/api/agent/own/read", json={"columns": ["SMILES", "IE"], "rows": [[NEW1, 80], ["CCO", 10]]},
                 headers=AG).json()
-    assert ok["rows"] == 2 and ok["source"] == "rows given by the agent" and len(p.asked) == 4
+    assert ok["rows"] == 2 and ok["source"] == "rows given by the agent" and len(p.asked) == 5
     monkeypatch.setattr(own, "MAX_ROWS", 1)
     assert c.post("/api/agent/own/read", json={"columns": ["SMILES", "IE"], "rows": [[NEW1, 80], ["CCO", 10]]},
                   headers=AG).status_code == 400
@@ -787,13 +792,14 @@ def test_the_marks_are_written_with_the_change(c, t, page, monkeypatch):
     assert out["added"] == 1
     camp = campaigns._read(cid)
     assert [x["by"] for x in camp["results"]] == ["user", "agent"]
-    # the user transfers: the import and the sample say that one value was entered by an agent
+    # the user transfers: the import and the samples say that one value was entered and one corrected by an agent
     tr = c.post(f"/api/campaigns/{cid}/transfer", json={}, headers=H).json()
     assert tr["added"] == 2
     b = own.batches()[0]
-    assert b["by"] == "user" and b["by_agent"] == 1 and "1 of these 2 values were entered by an agent" in b["note"]
+    assert b["by"] == "user" and b["by_agent"] == 2
+    assert "2 of these 2 values were entered or corrected by an agent" in b["note"]
     msgs = dict(zip(own.samples()["isomeric_SMILES"], own.samples()["messages"]))
-    assert "value entered by an agent" in msgs[NEW2] and "agent" not in msgs[NEW1]
+    assert "value entered by an agent" in msgs[NEW2] and "value corrected by an agent" in msgs[NEW1]
 
 
 def test_a_failed_write_fails_the_agents_change(c, t, monkeypatch):
@@ -844,3 +850,89 @@ def test_tools_answer_a_sentence_on_any_failure(c, t, monkeypatch):
     assert out["done"] is False and "could not complete" in out["message"]
     monkeypatch.setattr(agent_tools.ClientApp, "call", lambda *a, **k: (200, {"unexpected": True}))
     assert t.own_imports()["done"] is False and t.models_status()["done"] is False
+
+
+# ============================================================================================== the file question
+def _ask_in_background(c, body):
+    out = {}
+
+    def go():
+        out["r"] = c.post("/api/agent/own/read", json=body, headers=AG)
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th, out
+
+
+def _poll_until_ask(c, sid, tries=200):
+    for _ in range(tries):
+        r = c.post("/api/agent/sessions/poll", headers=H, json={"sid": sid, "page": "own", "visible": True}).json()
+        asks = [x for x in r["commands"] if x["kind"] == "ask"]
+        if asks:
+            return asks[0]
+        time.sleep(0.02)
+    raise AssertionError("no question came")
+
+
+def test_the_level_is_checked_again_after_the_answer(c, app, tmp_path, monkeypatch):
+    """The user lowers the level to look while the question is open, then clicks "Allow once": refused, not read."""
+    f = tmp_path / "my samples.csv"
+    f.write_text("SMILES,IE\n" + NEW1 + ",80\n", encoding="utf-8")
+    set_level(c, "edit")
+    read = []
+    monkeypatch.setattr(own, "read_table", lambda *a, **k: read.append(a))
+    sid = c.post("/api/agent/sessions/poll", headers=H, json={"page": "own"}).json()["sid"]
+    th, out = _ask_in_background(c, {"path": str(f)})
+    cmd = _poll_until_ask(c, sid)
+    set_level(c, "look")
+    assert c.post("/api/agent/sessions/result", headers=H,
+                  json={"cid": cmd["cid"], "done": True, "allowed": True}).json()["taken"] is True
+    th.join(30)
+    r = refused(out["r"])
+    assert r and 'the agent level is now "look"' in r["message"] and read == []
+
+
+def test_the_question_goes_out_with_the_time_left(app, monkeypatch):
+    """The page gets the seconds left of the server's wait, less the margin, counted from when it takes the question
+    (a late poll: a shorter time, never a longer one); a question with no time left is not delivered."""
+    s = app.state.agent.sessions
+    sid, _ = s.poll(None, "own")
+    rec, _ = s.send(sid, {"kind": "ask", "needs": "edit", "path": "C:\\x.csv", "deadline": agent.ask_deadline(10.0)})
+    time.sleep(0.5)
+    _, cmds = s.poll(sid, "own")
+    assert len(cmds) == 1 and "deadline" not in cmds[0]
+    assert 10.0 - agent.ASK_MARGIN - 1.0 < cmds[0]["expires"] <= 10.0 - agent.ASK_MARGIN - 0.5 + 0.05
+    s.send(sid, {"kind": "ask", "needs": "edit", "path": "C:\\y.csv", "deadline": time.monotonic() - 0.1})
+    assert s.poll(sid, "own")[1] == []
+    assert agent.ask_deadline(0.4) <= time.monotonic() + 0.3            # the margin: at most a quarter of a short wait
+    assert rec is not None
+
+
+def test_an_answer_after_the_server_gave_up_is_not_taken(c, app, tmp_path, monkeypatch):
+    """No answer within ASK_WAIT: refused; a click that arrives later is not taken (the page then says that the
+    question expired), and nothing is read."""
+    f = tmp_path / "my samples.csv"
+    f.write_text("SMILES,IE\n" + NEW1 + ",80\n", encoding="utf-8")
+    set_level(c, "edit")
+    monkeypatch.setattr(agent, "ASK_WAIT", 0.6)
+    read = []
+    monkeypatch.setattr(own, "read_table", lambda *a, **k: read.append(a))
+    sid = c.post("/api/agent/sessions/poll", headers=H, json={"page": "own"}).json()["sid"]
+    th, out = _ask_in_background(c, {"path": str(f)})
+    cmd = _poll_until_ask(c, sid)
+    assert cmd["expires"] <= 0.6
+    th.join(30)
+    assert "did not answer" in refused(out["r"])["message"]
+    assert c.post("/api/agent/sessions/result", headers=H,
+                  json={"cid": cmd["cid"], "done": True, "allowed": True}).json()["taken"] is False
+    assert read == []
+
+
+def test_only_open_dialogs_count_for_the_agent(monkeypatch, tmp_path):
+    """files.ask: every path a dialog returned may be read or written by the pages (was_chosen); only an open
+    dialog's path lets an agent read the file without the question (was_opened). No dialog is shown: _run is
+    replaced."""
+    a, b = tmp_path / "in.csv", tmp_path / "out.xlsx"
+    monkeypatch.setattr(files, "_run", lambda args, timeout: str(a if args["kind"] == "open" else b))
+    assert files.ask("open", "table") == str(a) and files.ask("save", "export") == str(b)
+    assert files.was_chosen(a) and files.was_chosen(b)
+    assert files.was_opened(a) and not files.was_opened(b)

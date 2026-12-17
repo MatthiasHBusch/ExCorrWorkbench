@@ -70,7 +70,7 @@ use it through MCP.
   listed in the page (activity list). What a page does because of an agent command (or after the agent opened it,
   until the user's own input) is sent as the agent's. Who changed samples and campaigns is written with the change
   (`by`, a campaign's history, the corrections of a result). A file the agent names is read only when the user
-  allows it in the page (or chose it in a file dialog). This is a rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
+  allows it in the page (or chose it in an open dialog of the workbench). This is a rule for agents that use the workbench's MCP server, not a security boundary: a program on the computer that calls
   the local API directly acts as the user. Details in `docs/agent.md`.
 - Documentation for chemists and the agent in `src/excorr_workbench/docs/` (overview, data, limits, workflows,
   agent); setting up Claude Desktop is in `docs/agent.md`.
@@ -211,11 +211,12 @@ use it through MCP.
   neighbours, which spreads exploration and balanced batches; it does not change predicted values, so exploitation
   skips a candidate whose Tanimoto to a pick of the batch is above a limit (a setting, default 0.7; 1 switches it
   off). In every strategy a candidate with the same parent structure (first InChIKey block of the largest fragment:
-  salt forms and stereoisomers count as one) as a pick or an open proposal is skipped; a batch can therefore come out
-  shorter than asked, and the message and the round record say how many each rule skipped. While a ranking runs, the
-  goal, target conditions, pool, ranking settings, *restore* and the measured-already flags cannot be changed (a value
-  sent again unchanged is accepted); a ranking whose campaign changed anyway stores nothing, and a pick whose
-  structure got a result or an open proposal meanwhile is dropped (said in the message). The prediction stored with
+  salt forms, acids and stereoisomers of one parent structure count as one) as a result of the campaign, a pick or an
+  open proposal is skipped; a batch can therefore come out shorter than asked, and the message and the round record
+  say how many each rule skipped. While a ranking runs, the goal, target conditions, pool, ranking settings, *restore*
+  and the measured-already flags cannot be changed (a value sent again unchanged is accepted); a ranking whose
+  campaign changed anyway stores nothing, and a pick whose parent structure got a result or an open proposal
+  meanwhile is dropped (said in the message). The prediction stored with
   a proposal comes from the ranking model fitted on measured data only (no placeholder of its batch or of open
   proposals); the values the ranking used after the placeholders are stored beside it (`rank_IP`, `rank_sd`, the
   score at the pick). Placeholders are never data: they are never stored
@@ -232,7 +233,9 @@ use it through MCP.
   placed once and kept in `map.parquet`). *Add the measured results to my data* copies them into your samples as one
   import (label = campaign name, origin `campaign:<id>`) through the duplicate check of *Your data*; they are then
   counted through your samples, not twice, as long as your samples hold them (after the import is removed there,
-  they count in the campaign again and can be added again). *Export* writes the measured results as .csv or .xlsx.
+  they count in the campaign again and can be added again). *Export* writes the measured results as .csv or .xlsx;
+  its columns `entered_by` and `changed_by` say "agent" when an agent entered the value or changed it last (empty
+  for you).
 - Evaluation: every measured proposal is compared with the prediction stored when it was proposed (mean, the
   model's SD without the measurement scatter and, for newer proposals, the 90 % interval for a new measurement), per
   round and over all rounds (bias, mean absolute error, RMSE, the share inside the interval, the rank correlation
@@ -241,8 +244,8 @@ use it through MCP.
   (2 x 1.645) of the stored interval; proposals without either are left out of that plot and counted). Proposals
   stored before predictions came from measured data only are marked "prediction stored with placeholders" (picks
   after the first of a batch, or with open proposals). Results for structures that were not proposed have no
-  prediction and are left out. *Export the evaluation* writes the measured proposals (.csv: one file) and, as .xlsx,
-  also the per-round table as a second sheet.
+  prediction and are left out. *Export the evaluation* writes the measured proposals (.csv: one file; `entered_by`
+  and `changed_by` as in *Export*) and, as .xlsx, also the per-round table as a second sheet.
 - Uncertainty check: the rows of a filtered subset of ExCorr 2.0 (at most 5,000) are held out by paper in 5 folds
   (fewer with fewer papers; at least two papers), each predicted by the ranking model fitted on all other training
   rows; shown are rows, papers, coverage of the 90 % interval, the mean absolute error by fifth of the uncertainty and

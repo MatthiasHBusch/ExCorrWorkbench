@@ -522,7 +522,7 @@ def register(srv, tools: AppTools, ToolAnnotations, render) -> None:
                                                                         "empty: found")] = None) -> str:
         """Level edit. Read the user's measurements for "Your data": rows given here, or a table file: a full local
         path, read once and only when the user allows it (the page asks them, with the full path; tell them to look
-        at the page; it waits up to a minute) or chose that file in a file dialog of the workbench. Answers a token, the columns with the proposed assignment
+        at the page; it waits up to a minute) or chose that file to open in a file dialog of the workbench. Answers a token, the columns with the proposed assignment
         to the columns of ExCorr 2.0 (mapping: column of ExCorr 2.0 -> position from 0) and the first rows. Nothing
         is stored; own_check and own_add take the token."""
         return run(tools.own_preview, columns, rows, path, sheet, header_row)

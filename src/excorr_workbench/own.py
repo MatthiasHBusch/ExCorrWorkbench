@@ -1391,7 +1391,8 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
     file, never inside the store folder (checked). StoreUnavailable when the store cannot be read or written now
     (nothing changed). by: "agent" when an agent adds them (the routes pass it), else the user; the import record
     says who ("by") and every sample added by an agent says so in its bookkeeping field `messages`. row_notes: {row
-    number of the table: a note for that sample's `messages`} (a transfer: "value entered by an agent")."""
+    number of the table: a note for that sample's `messages`} (a transfer: "value entered by an agent", "value
+    corrected by an agent" or both)."""
     if data_path is not None and pathlib.Path(data_path).resolve().parent == store_dir().resolve():
         raise ValueError("The store of your samples may not be the folder of the release table.")
     prep = Prepared(table, mapping, release, cache, release_key)
@@ -1432,8 +1433,15 @@ def add(table: Table, mapping: dict, release: pd.DataFrame | None = None, skip_d
                  "by": "agent" if by == "agent" else "user"}
         if by_agent:
             entry["by_agent"] = by_agent
-            entry["note"] = (f"{by_agent} of these {len(take)} values were "
-                             + ("added by an agent" if by == "agent" else "entered by an agent") + ".")
+            if by == "agent":
+                how = "added by an agent"
+            else:                                  # a transfer: the row notes say entered and / or corrected
+                said = [notes[table.lines[i]] for i in take if "agent" in notes.get(table.lines[i], "")]
+                ent = any("entered" in x for x in said)
+                cor = any("corrected" in x for x in said)
+                how = ("entered or corrected by an agent" if ent and cor else
+                       "corrected by an agent" if cor else "entered by an agent")
+            entry["note"] = f"{by_agent} of these {len(take)} values were {how}."
         all_rows = pd.concat([own_rows, new], ignore_index=True) if len(own_rows) else new
         _write_samples(all_rows)
         entries = _read_batches()

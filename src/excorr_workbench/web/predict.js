@@ -1,6 +1,6 @@
 /* Prediction page: compounds and conditions in, predictions with their uncertainty metrics out (see prediction.py and
    modeling/uncertainty.py). The models of the loaded build are prepared once in the background; this page shows the
-   progress. Values in the scale chosen in the header (IP or IE), the other one beside it. One row per result; a
+   progress. Values in IP, with the IE beside it in brackets. One row per result; a
    click on the row opens its details under it. */
 "use strict";
 (function () {
@@ -1029,7 +1029,7 @@
     if (ip == null) return "—";
     var main = EXR.fmtEff(ip, "IP");
     if (!withOther) return main;
-    return main + ' <span class="muted">(IE ' + EXR.fmtEff(EXR.ieOf(ip), "IE") + ")</span>";
+    return main + ' <span class="muted">(IE ' + esc(EXR.ieShort(ip, 1)) + ")</span>";
   }
 
   function predText(v) {          // [mean, lo, hi] in IP
@@ -1037,10 +1037,11 @@
     return "<b>" + effText(v[0]) + "</b> [" + effText(v[1]) + ", " + effText(v[2]) + "]";
   }
 
-  /* the same three values as IE, for the brackets behind them: "IE 72 % [-5, 95]" */
+  /* the same three values as IE in whole percent, for the brackets behind them: "IE 72 % [-5, 95]" (EXR.ieShort:
+     more decimals only where a value below 100 % would print as 100) */
   function otherText(v) {
     if (!v || v.length !== 3 || v.some(function (x) { return x == null || isNaN(x); })) return "";
-    var ie = v.map(function (x) { return String(Math.round(EXR.ieOf(x)) + 0); });      // + 0: no "-0"
+    var ie = v.map(function (x) { return EXR.ieShort(x, 0).replace(" %", ""); });
     return "IE " + ie[0] + " % [" + ie[1] + ", " + ie[2] + "]";
   }
 
